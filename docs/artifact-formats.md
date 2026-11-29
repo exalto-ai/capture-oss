@@ -92,7 +92,7 @@ binds the complete archive during share intake.
 
 ### `evidence.tlsn`
 
-Contains the serialized TLSNotary presentation, notary signature, provider TLS
+Contains the BCS-encoded TLSNotary presentation, notary signature, provider TLS
 identity binding, and selective-disclosure proof. It is the cryptographic
 evidence, not a human-readable receipt.
 
@@ -103,9 +103,9 @@ Present only in a Witnessed package. Contains the JSON
 `connected_at_unix_ms`, and the hexadecimal `request_disclosed_sha256`,
 `response_disclosed_sha256`, and secp256k1 `signature`. The signature is a
 64-byte ECDSA signature over SHA-256 of `Undertext witness receipt\0` followed by
-the bincode encoding of the other five fields in that order (strings as a
-little-endian `u64` length and UTF-8 bytes, the time as a little-endian `u64`,
-each digest as 32 raw bytes). The prefix keeps a witness signature from ever
+the [BCS](https://github.com/serde-tools/bcs) encoding of the other five fields
+in that order (strings as a ULEB128 length and UTF-8 bytes, the time as a
+little-endian `u64`, each digest as 32 raw bytes). The prefix keeps a witness signature from ever
 verifying as a capture receipt or TLSNotary attestation from the same key.
 
 ### `manifest.json`

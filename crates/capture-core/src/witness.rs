@@ -203,7 +203,7 @@ fn witness_receipt_message(receipt: &WitnessReceipt) -> Result<Vec<u8>> {
         response_disclosed_sha256: [u8; 32],
     }
 
-    let payload = bincode::serialize(&UnsignedReceipt {
+    let payload = bcs::to_bytes(&UnsignedReceipt {
         format: &receipt.format,
         server_name: &receipt.server_name,
         connected_at_unix_ms: receipt.connected_at_unix_ms,
@@ -335,7 +335,7 @@ where
     S: AsyncWrite + Unpin,
     M: Serialize,
 {
-    let value = bincode::serialize(message)?;
+    let value = bcs::to_bytes(message)?;
     validate_frame_length(value.len(), WITNESS_MAX_FRAME_BYTES)?;
     socket
         .write_all(&(value.len() as u32).to_be_bytes())
@@ -356,7 +356,7 @@ where
     validate_frame_length(length, WITNESS_MAX_FRAME_BYTES)?;
     let mut value = vec![0u8; length];
     socket.read_exact(&mut value).await?;
-    Ok(bincode::deserialize(&value)?)
+    Ok(bcs::from_bytes(&value)?)
 }
 
 /// Framed messages read on a dedicated task, so a relay loop can select on a
@@ -1072,7 +1072,9 @@ mod tests {
             issue_witness_receipt(&key, "api.openai.com".to_owned(), 42, b"a", b"b").unwrap();
         let mut expected = b"Undertext witness receipt\0".to_vec();
         for text in [WITNESS_RECEIPT_FORMAT, "api.openai.com"] {
-            expected.extend_from_slice(&(text.len() as u64).to_le_bytes());
+            // A ULEB128 length is a single byte below 128.
+            assert!(text.len() < 128);
+            expected.push(text.len() as u8);
             expected.extend_from_slice(text.as_bytes());
         }
         expected.extend_from_slice(&42u64.to_le_bytes());

@@ -841,7 +841,7 @@ fn capture_receipt_message(receipt: &CaptureReceipt) -> Result<Vec<u8>> {
         server_ephemeral_key: &'a ServerEphemKey,
     }
 
-    let payload = bincode::serialize(&UnsignedReceipt {
+    let payload = bcs::to_bytes(&UnsignedReceipt {
         format: &receipt.format,
         server_name: &receipt.server_name,
         root_binding: receipt.root_binding,
@@ -931,7 +931,7 @@ impl CaptureCheckpoint {
             provider_name,
             created_at_unix_ms,
             handshake_data,
-            checkpoint: bincode::serialize(state).context("serializing capture checkpoint")?,
+            checkpoint: bcs::to_bytes(state).context("serializing capture checkpoint")?,
         })
     }
 
@@ -973,7 +973,7 @@ impl CaptureCheckpoint {
             bail!("unsupported capture checkpoint format: {}", self.format);
         }
         let state: tlsn::deferred::DeferredProverState =
-            bincode::deserialize(&self.checkpoint).context("decoding capture checkpoint")?;
+            bcs::from_bytes(&self.checkpoint).context("decoding capture checkpoint")?;
         self.receipt.validate_records(state.records())?;
         Ok(state)
     }
@@ -984,7 +984,7 @@ impl CaptureCheckpoint {
     /// contents as a saved `.llmcapture` file and must be stored accordingly.
     #[cfg(feature = "vault")]
     pub fn to_encrypted_bytes(&self, vault: &crate::vault::Vault) -> Result<Vec<u8>> {
-        let bytes = bincode::serialize(self).context("serializing capture checkpoint")?;
+        let bytes = bcs::to_bytes(self).context("serializing capture checkpoint")?;
         vault.encrypt(&bytes)
     }
 
@@ -992,8 +992,8 @@ impl CaptureCheckpoint {
     /// identifier, provider, checkpoint, and receipt binding.
     #[cfg(feature = "vault")]
     pub fn from_encrypted_bytes(encrypted: &[u8], vault: &crate::vault::Vault) -> Result<Self> {
-        let checkpoint: Self = bincode::deserialize(&vault.decrypt(encrypted)?)
-            .context("decoding capture checkpoint")?;
+        let checkpoint: Self =
+            bcs::from_bytes(&vault.decrypt(encrypted)?).context("decoding capture checkpoint")?;
         if checkpoint.format != CAPTURE_CHECKPOINT_FORMAT {
             bail!(
                 "unsupported capture checkpoint format: {}",
@@ -1201,12 +1201,12 @@ pub async fn capture_streaming_request(
             drop(handle);
             write_frame(
                 &mut socket,
-                &bincode::serialize(&request)?,
+                &bcs::to_bytes(&request)?,
                 capture.max_frame_bytes,
             )
             .await?;
             let receipt: CaptureReceipt =
-                bincode::deserialize(&read_frame(&mut socket, capture.max_frame_bytes).await?)?;
+                bcs::from_bytes(&read_frame(&mut socket, capture.max_frame_bytes).await?)?;
             if receipt.server_name() != server_name {
                 bail!("notary receipt provider does not match capture provider");
             }
@@ -1295,7 +1295,7 @@ async fn notarize_capture_checkpoint_within(
                 records: state.records().clone(),
                 prove_request: prove_config.to_request(),
             };
-            write_frame(&mut socket, &bincode::serialize(&request)?, max_frame_bytes).await?;
+            write_frame(&mut socket, &bcs::to_bytes(&request)?, max_frame_bytes).await?;
 
             let session = Session::new(socket);
             let mut prover_context = session.new_context()?;
@@ -1344,17 +1344,17 @@ async fn notarize_capture_checkpoint_within(
             let mut socket = driver.into_io().await?;
             write_frame(
                 &mut socket,
-                &bincode::serialize(&attestation_request)?,
+                &bcs::to_bytes(&attestation_request)?,
                 max_frame_bytes,
             )
             .await?;
             let attestation: Attestation =
-                bincode::deserialize(&read_frame(&mut socket, max_frame_bytes).await?)?;
+                bcs::from_bytes(&read_frame(&mut socket, max_frame_bytes).await?)?;
             attestation_request.validate(&attestation, &crypto_provider)?;
             Ok(LocalProof {
                 server_name: checkpoint.receipt.server_name.clone(),
-                attestation: bincode::serialize(&attestation)?,
-                secrets: bincode::serialize(&secrets)?,
+                attestation: bcs::to_bytes(&attestation)?,
+                secrets: bcs::to_bytes(&secrets)?,
             })
         })
         .await
@@ -1685,7 +1685,7 @@ async fn run_capture_session(
     let request_bytes = read_frame(&mut socket, max_frame_bytes)
         .await
         .map_err(NotarySessionFailure::client)?;
-    let request: CaptureSessionRequest = bincode::deserialize(&request_bytes)
+    let request: CaptureSessionRequest = bcs::from_bytes(&request_bytes)
         .map_err(|error| NotarySessionFailure::client(error.into()))?;
     if request.root_binding != checkpoint_state.root_binding()
         || request.record_digest != checkpoint_state.record_digest()
@@ -1703,8 +1703,8 @@ async fn run_capture_session(
         server_ephemeral_key,
     )
     .map_err(NotarySessionFailure::service)?;
-    let receipt = bincode::serialize(&receipt)
-        .map_err(|error| NotarySessionFailure::service(error.into()))?;
+    let receipt =
+        bcs::to_bytes(&receipt).map_err(|error| NotarySessionFailure::service(error.into()))?;
     write_frame(&mut socket, &receipt, max_frame_bytes)
         .await
         .map_err(NotarySessionFailure::client)?;
@@ -1734,7 +1734,7 @@ async fn run_notarization_session(
     let request_bytes = read_tokio_frame(&mut socket, max_frame_bytes)
         .await
         .map_err(NotarySessionFailure::client)?;
-    let request: NotarizationSessionRequest = bincode::deserialize(&request_bytes)
+    let request: NotarizationSessionRequest = bcs::from_bytes(&request_bytes)
         .map_err(|error| NotarySessionFailure::client(error.into()))?;
     let transcript_bytes = validate_notarization_admission_binding(
         &request.receipt,
@@ -1798,7 +1798,7 @@ async fn run_notarization_session(
     let attestation_request = read_frame(&mut socket, max_frame_bytes)
         .await
         .map_err(NotarySessionFailure::client)?;
-    let attestation_request: AttestationRequest = bincode::deserialize(&attestation_request)
+    let attestation_request: AttestationRequest = bcs::from_bytes(&attestation_request)
         .map_err(|error| NotarySessionFailure::client(error.into()))?;
     let attestation = sign_attestation(
         &signing_key,
@@ -1808,8 +1808,8 @@ async fn run_notarization_session(
         output.transcript_commitments,
     )
     .map_err(NotarySessionFailure::service)?;
-    let attestation = bincode::serialize(&attestation)
-        .map_err(|error| NotarySessionFailure::service(error.into()))?;
+    let attestation =
+        bcs::to_bytes(&attestation).map_err(|error| NotarySessionFailure::service(error.into()))?;
     write_frame(&mut socket, &attestation, max_frame_bytes)
         .await
         .map_err(NotarySessionFailure::client)?;
@@ -1953,8 +1953,8 @@ fn make_disclosed_presentation_with_provider(
 ) -> Result<DisclosedPresentation> {
     use tlsn::attestation::{Attestation, Secrets, presentation::Presentation};
 
-    let attestation: Attestation = bincode::deserialize(&proof.attestation)?;
-    let secrets: Secrets = bincode::deserialize(&proof.secrets)?;
+    let attestation: Attestation = bcs::from_bytes(&proof.attestation)?;
+    let secrets: Secrets = bcs::from_bytes(&proof.secrets)?;
     let transcript = HttpTranscript::parse(secrets.transcript())?;
     let ranges = disclosed_http_ranges(&transcript, "in proof")?;
 
@@ -2014,7 +2014,7 @@ fn make_trace_evidence_with_provider(
         response_bytes = disclosed.response.len(),
         "built selectively disclosed local presentation"
     );
-    let evidence = bincode::serialize(&disclosed.presentation)?;
+    let evidence = bcs::to_bytes(&disclosed.presentation)?;
     let created_at_unix_ms = disclosed
         .connection_time_unix_seconds
         .checked_mul(1000)
@@ -2058,7 +2058,7 @@ fn verify_capture_value_with_provider(
     {
         bail!("capture artifact hashes do not match the manifest");
     }
-    let presentation: Presentation = bincode::deserialize(&capture.evidence)?;
+    let presentation: Presentation = bcs::from_bytes(&capture.evidence)?;
     if presentation.verifying_key().data.as_slice() != trusted_notary_key {
         bail!("presentation was not signed by the trusted notary key");
     }
@@ -3548,9 +3548,9 @@ mod tests {
             &state,
         )
         .unwrap();
-        let checkpoint = bincode::serialize(&checkpoint).unwrap();
+        let checkpoint = bcs::to_bytes(&checkpoint).unwrap();
         drop(state);
-        let checkpoint: CaptureCheckpoint = bincode::deserialize(&checkpoint).unwrap();
+        let checkpoint: CaptureCheckpoint = bcs::from_bytes(&checkpoint).unwrap();
         let checkpoint_debug = format!("{checkpoint:?}");
         assert!(checkpoint_debug.contains("trc-test"));
         assert!(checkpoint_debug.contains(&format!(
@@ -3592,7 +3592,7 @@ mod tests {
             "mutated encrypted records must fail the receipt digest check"
         );
 
-        // bincode encodes the fixed-size root binding and salt first, followed
+        // BCS encodes the fixed-size root binding and salt first, followed
         // by the client-only traffic keys. Changing the first traffic-key byte
         // leaves the signed record digest intact, reaches the fresh proof, and
         // must fail its root-binding check.
@@ -3672,7 +3672,7 @@ mod tests {
                     .unwrap();
                 write_frame(
                     &mut socket,
-                    &bincode::serialize(&request).unwrap(),
+                    &bcs::to_bytes(&request).unwrap(),
                     DEFAULT_NOTARY_MAX_FRAME_BYTES,
                 )
                 .await

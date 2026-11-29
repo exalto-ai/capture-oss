@@ -354,7 +354,7 @@ async fn run_proxy_tls_http_commitment_and_proof(profile: ProofProfile) -> Resul
         return Ok(());
     }
     let output = prove_result?;
-    let proof_output_bytes = bincode::serialized_size(&output)?;
+    let proof_output_bytes = bcs::serialized_size(&output)?;
     if profile.commit_http {
         assert_eq!(
             output.transcript_commitments.len(),

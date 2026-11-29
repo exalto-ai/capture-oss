@@ -118,7 +118,7 @@ async fn profiles_capture_and_notarization_in_a_separate_notary_container() -> R
     eprintln!(
         "split_proxy_tls_profile tokens={tokens} request_bytes={} provider_status={provider_status} provider_response_bytes={provider_response_bytes} proof_bytes={} capture_ms={capture_ms} client_notarize_ms={notarization_ms}",
         body.len(),
-        bincode::serialized_size(&proof)?,
+        bcs::serialized_size(&proof)?,
     );
     Ok(())
 }
