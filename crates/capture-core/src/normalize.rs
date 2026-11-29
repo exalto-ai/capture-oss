@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     TraceEvidenceManifest,
     public::{
-        NORMALIZER_VERSION, OTEL_SEMCONV_VERSION, PUBLIC_TRACE_FORMAT, canonical_trace_bytes,
+        NORMALIZER_VERSION, OTEL_SEMCONV_VERSION, PUBLIC_TRACE_FORMAT, canonical_json,
         validate_public_trace_bytes,
     },
 };
@@ -95,7 +95,7 @@ pub fn render_public_trace(inferences: &[VerifiedInference]) -> Result<Vec<u8>> 
             }]
         }]
     });
-    let bytes = canonical_trace_bytes(&trace)?;
+    let bytes = canonical_json(&trace)?;
     validate_public_trace_bytes(&bytes)?;
     Ok(bytes)
 }
@@ -766,9 +766,7 @@ fn string_array_attribute(key: &str, values: &[String]) -> Value {
 }
 
 fn canonical_json_string(value: &Value) -> Result<String> {
-    let mut bytes = canonical_trace_bytes(value)?;
-    bytes.pop();
-    String::from_utf8(bytes).context("canonical JSON is UTF-8")
+    String::from_utf8(canonical_json(value)?).context("canonical JSON is UTF-8")
 }
 
 fn trace_id(inferences: &[VerifiedInference]) -> Result<String> {

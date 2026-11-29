@@ -85,9 +85,10 @@ never present a Witnessed package as Notarized.
 ### `archive-manifest.json`
 
 Declares the trace-package and evidence formats, the ordered path, size, and
-SHA-256 of every package entry, and `package_sha256`. The package digest covers
-compact JSON containing the evidence format and ordered file
-declarations; it is independent of ZIP metadata. A separate outer SHA-256
+SHA-256 of every package entry, and `package_sha256`. The package digest is
+the SHA-256 of the [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS)
+encoding of `{"format": <evidence format>, "files": <file declarations>}`; it
+is independent of ZIP metadata. A separate outer SHA-256
 binds the complete archive during share intake.
 
 ### `evidence.tlsn`
@@ -133,11 +134,10 @@ output, usage, finish reasons, and tool calls.
 
 ### `trace.otlp.json`
 
-Contains canonical UTF-8 JSON in `ucp/otlp-trace/v1`. Object keys are
-sorted by UTF-8 byte order, arrays retain input order, scalar values use compact
-JSON encoding, and the file ends in exactly one LF. This rule is identified as
-`ucp/json-lexicographic/v1`; it is intentionally not described as RFC
-8785.
+Contains `ucp/otlp-trace/v1` encoded as RFC 8785 (JCS) canonical JSON, with
+no trailing newline. JCS writes numbers as IEEE 754 doubles, so a provider
+exchange containing an integer beyond 2^53 is not normalized rather than shown
+with a different value.
 
 ## Canonical trace shape
 
@@ -160,7 +160,7 @@ Supported span attributes are:
 - optional `gen_ai.response.model`;
 - optional non-negative `gen_ai.usage.input_tokens` and
   `gen_ai.usage.output_tokens`, encoded as OTLP JSON integer strings;
-- optional canonical JSON strings in `gen_ai.input.messages` and
+- optional JCS-encoded JSON strings in `gen_ai.input.messages` and
   `gen_ai.output.messages`;
 - optional `gen_ai.response.finish_reasons`, `gen_ai.conversation.id`, and
   `server.address`.
