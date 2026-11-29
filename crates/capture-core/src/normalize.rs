@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     TraceEvidenceManifest,
     public::{
-        NORMALIZER_VERSION, OTEL_SEMCONV_VERSION, PUBLIC_TRACE_FORMAT, canonical_json,
-        validate_public_trace_bytes,
+        NORMALIZER_SCOPE, NORMALIZER_VERSION, OTEL_SCHEMA_URL, PUBLIC_TRACE_FORMAT, SERVICE_NAME,
+        canonical_json, span_name, validate_public_trace_bytes,
     },
 };
 
@@ -75,22 +75,20 @@ pub fn render_public_trace(inferences: &[VerifiedInference]) -> Result<Vec<u8>> 
         "a public trace cannot mix provider adapters"
     );
     let trace_id = trace_id(inferences)?;
-    let conversation_id = format!("notary:{trace_id}");
     let spans = inferences
         .iter()
         .enumerate()
-        .map(|(index, inference)| inference_span(inference, &trace_id, &conversation_id, index))
+        .map(|(index, inference)| inference_span(inference, &trace_id, index))
         .collect::<Result<Vec<_>>>()?;
     let trace = json!({
         "resourceSpans": [{
             "resource": {"attributes": [
-                string_attribute("notary.format", PUBLIC_TRACE_FORMAT),
-                string_attribute("notary.normalizer.version", NORMALIZER_VERSION),
-                string_attribute("otel.semconv.version", OTEL_SEMCONV_VERSION),
-                string_attribute("service.name", "notary")
+                string_attribute("service.name", SERVICE_NAME),
+                string_attribute("ucp.trace.format", PUBLIC_TRACE_FORMAT)
             ]},
+            "schemaUrl": OTEL_SCHEMA_URL,
             "scopeSpans": [{
-                "scope": {"name": "notary.normalizer", "version": NORMALIZER_VERSION},
+                "scope": {"name": NORMALIZER_SCOPE, "version": NORMALIZER_VERSION},
                 "spans": spans
             }]
         }]
@@ -100,14 +98,8 @@ pub fn render_public_trace(inferences: &[VerifiedInference]) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
-fn inference_span(
-    inference: &VerifiedInference,
-    trace_id: &str,
-    conversation_id: &str,
-    index: usize,
-) -> Result<Value> {
+fn inference_span(inference: &VerifiedInference, trace_id: &str, index: usize) -> Result<Value> {
     let mut attributes = vec![
-        string_attribute("gen_ai.conversation.id", conversation_id),
         string_attribute(
             "gen_ai.input.messages",
             &canonical_json_string(&inference.input_messages)?,
@@ -145,7 +137,7 @@ fn inference_span(
         "attributes": attributes,
         "endTimeUnixNano": start.to_string(),
         "kind": 3,
-        "name": "gen_ai.inference",
+        "name": span_name(&inference.operation, &inference.request_model),
         "spanId": span_id,
         "startTimeUnixNano": start.to_string(),
         "traceId": trace_id,

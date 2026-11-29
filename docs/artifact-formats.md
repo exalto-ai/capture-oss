@@ -141,17 +141,14 @@ with a different value.
 
 ## Canonical trace shape
 
-The trace is a minimal OTLP JSON `resourceSpans` payload. It has one resource
-and instrumentation scope and one or more ordered `gen_ai.inference` client
-spans. The resource identifies:
-
-- `notary.format = ucp/otlp-trace/v1`
-- `notary.normalizer.version = ucp/normalizer/v1`
-- `otel.semconv.version = 1.37.0`
-- `service.name = notary`
-
-The instrumentation scope is `notary.normalizer` at version
-`ucp/normalizer/v1`.
+The trace is a minimal OTLP JSON `resourceSpans` payload that follows the
+OpenTelemetry semantic conventions named by its `schemaUrl`,
+`https://opentelemetry.io/schemas/1.37.0`. It has one resource and
+instrumentation scope and one or more ordered client spans, each named
+`{gen_ai.operation.name} {gen_ai.request.model}` as the GenAI conventions
+specify. The resource has exactly two attributes, `service.name =
+undertext-capture` and `ucp.trace.format = ucp/otlp-trace/v1`, and the
+instrumentation scope is `ucp.normalizer` at version `ucp/normalizer/v1`.
 
 Supported span attributes are:
 
@@ -162,8 +159,7 @@ Supported span attributes are:
   `gen_ai.usage.output_tokens`, encoded as OTLP JSON integer strings;
 - optional JCS-encoded JSON strings in `gen_ai.input.messages` and
   `gen_ai.output.messages`;
-- optional `gen_ai.response.finish_reasons`, `gen_ai.conversation.id`, and
-  `server.address`.
+- optional `gen_ai.response.finish_reasons` and `server.address`.
 
 A model-emitted tool call is provider-authenticated output. A tool result in a
 later request is authenticated only as input supplied by the client. The trace
