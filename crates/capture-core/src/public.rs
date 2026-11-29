@@ -10,7 +10,17 @@ use serde_json::Value;
 
 pub const PUBLIC_TRACE_FORMAT: &str = "ucp/otlp-trace/v1";
 pub const NORMALIZER_VERSION: &str = "ucp/normalizer/v1";
-pub const OTEL_SEMCONV_VERSION: &str = "1.37.0";
+/// The instrumentation scope that emits every public span.
+pub const NORMALIZER_SCOPE: &str = "ucp.normalizer";
+/// The OpenTelemetry semantic conventions the spans follow.
+pub const OTEL_SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.37.0";
+pub const SERVICE_NAME: &str = "undertext-capture";
+
+/// The span name OpenTelemetry's GenAI conventions give an inference:
+/// `{gen_ai.operation.name} {gen_ai.request.model}`.
+pub fn span_name(operation: &str, request_model: &str) -> String {
+    format!("{operation} {request_model}")
+}
 /// Serializes `value` with the JSON Canonicalization Scheme (RFC 8785).
 ///
 /// JCS writes every number as an IEEE 754 double, so an integer beyond 2^53
@@ -68,31 +78,25 @@ fn validate_trace_shape(value: &Value) -> Result<()> {
     );
     let resource_span = object_with_fields(
         &resource_spans[0],
-        &["resource", "scopeSpans"],
+        &["resource", "schemaUrl", "scopeSpans"],
         "resource span",
     )?;
+    ensure!(
+        resource_span["schemaUrl"] == OTEL_SCHEMA_URL,
+        "public trace OpenTelemetry schema is unsupported"
+    );
     let resource = object_with_fields(&resource_span["resource"], &["attributes"], "resource")?;
     let resource_attributes = attributes(&resource["attributes"], "resource attributes")?;
-    let normalizer_version = string_attribute(&resource_attributes, "notary.normalizer.version")?;
-    let otel_semconv_version = string_attribute(&resource_attributes, "otel.semconv.version")?;
     ensure!(
-        string_attribute(&resource_attributes, "notary.format")? == PUBLIC_TRACE_FORMAT,
+        string_attribute(&resource_attributes, "ucp.trace.format")? == PUBLIC_TRACE_FORMAT,
         "public trace format is unsupported"
     );
     ensure!(
-        normalizer_version == NORMALIZER_VERSION,
-        "public trace normalizer version is unsupported"
+        string_attribute(&resource_attributes, "service.name")? == SERVICE_NAME,
+        "public trace service.name must be {SERVICE_NAME}"
     );
     ensure!(
-        otel_semconv_version == OTEL_SEMCONV_VERSION,
-        "public trace OpenTelemetry semantic-convention version is unsupported"
-    );
-    ensure!(
-        string_attribute(&resource_attributes, "service.name")? == "notary",
-        "public trace service.name must be notary"
-    );
-    ensure!(
-        resource_attributes.len() == 4,
+        resource_attributes.len() == 2,
         "public trace resource has unsupported attributes"
     );
 
@@ -111,7 +115,7 @@ fn validate_trace_shape(value: &Value) -> Result<()> {
         "instrumentation scope",
     )?;
     ensure!(
-        scope["name"] == "notary.normalizer",
+        scope["name"] == NORMALIZER_SCOPE,
         "unexpected instrumentation scope"
     );
     ensure!(
@@ -141,10 +145,6 @@ fn validate_trace_shape(value: &Value) -> Result<()> {
             "inference span",
         )?;
         ensure!(
-            span["name"] == "gen_ai.inference",
-            "public span must be gen_ai.inference"
-        );
-        ensure!(
             span["kind"] == 3,
             "public span must use OpenTelemetry CLIENT kind"
         );
@@ -169,8 +169,12 @@ fn validate_trace_shape(value: &Value) -> Result<()> {
 
         let span_attributes = attributes(&span["attributes"], "inference span attributes")?;
         let span_provider = string_attribute(&span_attributes, "gen_ai.provider.name")?;
-        string_attribute(&span_attributes, "gen_ai.operation.name")?;
-        string_attribute(&span_attributes, "gen_ai.request.model")?;
+        let operation = string_attribute(&span_attributes, "gen_ai.operation.name")?;
+        let request_model = string_attribute(&span_attributes, "gen_ai.request.model")?;
+        ensure!(
+            span["name"] == span_name(&operation, &request_model),
+            "public span name must be its operation and request model"
+        );
         if let Some(value) = span_attributes.get("gen_ai.response.model") {
             string_value(value, "gen_ai.response.model")?;
         }
@@ -193,10 +197,8 @@ fn validate_trace_shape(value: &Value) -> Result<()> {
         if let Some(value) = span_attributes.get("gen_ai.response.finish_reasons") {
             string_array_value(value, "gen_ai.response.finish_reasons")?;
         }
-        for key in ["gen_ai.conversation.id", "server.address"] {
-            if let Some(value) = span_attributes.get(key) {
-                string_value(value, key)?;
-            }
+        if let Some(value) = span_attributes.get("server.address") {
+            string_value(value, "server.address")?;
         }
         let supported = [
             "gen_ai.provider.name",
@@ -208,7 +210,6 @@ fn validate_trace_shape(value: &Value) -> Result<()> {
             "gen_ai.input.messages",
             "gen_ai.output.messages",
             "gen_ai.response.finish_reasons",
-            "gen_ai.conversation.id",
             "server.address",
         ];
         ensure!(
@@ -224,7 +225,6 @@ fn validate_trace_shape(value: &Value) -> Result<()> {
             provider = Some(span_provider);
         }
     }
-    let _ = (normalizer_version, otel_semconv_version, provider);
     Ok(())
 }
 
@@ -350,7 +350,7 @@ mod tests {
         without_version["resourceSpans"][0]["resource"]["attributes"]
             .as_array_mut()
             .expect("resource attributes")
-            .retain(|attribute| attribute["key"] != "notary.normalizer.version");
+            .retain(|attribute| attribute["key"] != "ucp.trace.format");
         assert!(validate_trace_shape(&without_version).is_err());
     }
 

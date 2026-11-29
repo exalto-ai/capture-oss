@@ -402,7 +402,7 @@ const fixtureTrace: TraceContent = {
           {
             spans: [
               {
-                name: 'gen_ai.inference',
+                name: 'chat openai/gpt-5-mini',
                 traceId: '31f90c419f264b70b09fb1baf4f567d0',
                 attributes: [
                   { key: 'gen_ai.provider.name', value: { stringValue: 'openrouter' } },
