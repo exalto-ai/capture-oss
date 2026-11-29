@@ -630,10 +630,10 @@ fn require_package_format(kind: EvidenceKind, bytes: &[u8]) -> Result<()> {
 }
 
 fn package_digest(kind: EvidenceKind, files: &[ArchiveFile]) -> Result<String> {
-    let canonical = serde_json::to_vec(&PackageDigest {
+    let canonical = crate::public::canonical_json(&serde_json::to_value(PackageDigest {
         format: kind.evidence_format(),
         files,
-    })
+    })?)
     .context("encoding package digest input")?;
     Ok(sha256_hex(&canonical))
 }

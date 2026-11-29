@@ -11,73 +11,52 @@ use serde_json::Value;
 pub const PUBLIC_TRACE_FORMAT: &str = "ucp/otlp-trace/v1";
 pub const NORMALIZER_VERSION: &str = "ucp/normalizer/v1";
 pub const OTEL_SEMCONV_VERSION: &str = "1.37.0";
-pub const CANONICALIZATION_ID: &str = "ucp/json-lexicographic/v1";
+/// Serializes `value` with the JSON Canonicalization Scheme (RFC 8785).
+///
+/// JCS writes every number as an IEEE 754 double, so an integer beyond 2^53
+/// would come out as a different number. A trace must never show a value the
+/// provider did not send, so such integers are refused instead, as I-JSON
+/// (RFC 7493) requires.
+pub fn canonical_json(value: &Value) -> Result<Vec<u8>> {
+    ensure_exact_numbers(value)?;
+    serde_json_canonicalizer::to_vec(value).context("canonicalizing JSON")
+}
 
-/// The public trace must already use the contract's deterministic byte form.
-/// Objects are sorted by UTF-8 key bytes, arrays preserve order, and scalar
-/// values use `serde_json`'s compact JSON representation followed by one LF.
-/// This identifier is intentionally not called RFC 8785: its precise behavior
-/// is this function.
-pub fn canonical_trace_bytes(value: &Value) -> Result<Vec<u8>> {
-    let mut canonical = canonical_json(value)?;
-    canonical.push(b'\n');
-    Ok(canonical)
+fn ensure_exact_numbers(value: &Value) -> Result<()> {
+    const MAX_EXACT_INTEGER: u64 = 1 << 53;
+    match value {
+        Value::Number(number) => {
+            let exact = if let Some(integer) = number.as_u64() {
+                integer <= MAX_EXACT_INTEGER
+            } else if let Some(integer) = number.as_i64() {
+                integer.unsigned_abs() <= MAX_EXACT_INTEGER
+            } else {
+                // A float is already a double. serde_json also parses an
+                // integer beyond 64 bits as one, so that rare case was
+                // rounded on input and cannot be detected here.
+                true
+            };
+            ensure!(
+                exact,
+                "JSON number {number} is outside the range RFC 8785 represents exactly"
+            );
+        }
+        Value::Array(values) => values.iter().try_for_each(ensure_exact_numbers)?,
+        Value::Object(values) => values.values().try_for_each(ensure_exact_numbers)?,
+        Value::Null | Value::Bool(_) | Value::String(_) => {}
+    }
+    Ok(())
 }
 
 /// Check the canonical bytes and the supported provider-inference OTLP shape.
 /// This is useful for unsigned local previews before a disclosure is admitted.
 pub fn validate_public_trace_bytes(bytes: &[u8]) -> Result<()> {
-    validate_canonical_trace(bytes)
-}
-
-fn validate_canonical_trace(bytes: &[u8]) -> Result<()> {
     let value: Value = serde_json::from_slice(bytes).context("parsing public trace JSON")?;
-    let canonical = canonical_trace_bytes(&value)?;
     ensure!(
-        canonical == bytes,
-        "public trace is not canonical {}; serialize it with the contract's deterministic JSON rule",
-        CANONICALIZATION_ID
+        canonical_json(&value)? == bytes,
+        "public trace is not RFC 8785 canonical JSON"
     );
     validate_trace_shape(&value)
-}
-
-fn canonical_json(value: &Value) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    write_canonical_json(value, &mut output)?;
-    Ok(output)
-}
-
-fn write_canonical_json(value: &Value, output: &mut Vec<u8>) -> Result<()> {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
-            serde_json::to_writer(output, value)?;
-        }
-        Value::Array(values) => {
-            output.push(b'[');
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    output.push(b',');
-                }
-                write_canonical_json(value, output)?;
-            }
-            output.push(b']');
-        }
-        Value::Object(values) => {
-            output.push(b'{');
-            let mut entries = values.iter().collect::<Vec<_>>();
-            entries.sort_unstable_by(|(left, _), (right, _)| left.as_bytes().cmp(right.as_bytes()));
-            for (index, (key, value)) in entries.into_iter().enumerate() {
-                if index != 0 {
-                    output.push(b',');
-                }
-                serde_json::to_writer(&mut *output, key)?;
-                output.push(b':');
-                write_canonical_json(value, output)?;
-            }
-            output.push(b'}');
-        }
-    }
-    Ok(())
 }
 
 fn validate_trace_shape(value: &Value) -> Result<()> {
@@ -363,14 +342,45 @@ mod tests {
     const FIXTURE_TRACE: &[u8] = include_bytes!("../tests/fixtures/public-trace/trace.otlp.json");
     #[test]
     fn trace_requires_canonical_bytes_and_explicit_versions() {
+        validate_public_trace_bytes(FIXTURE_TRACE).unwrap();
         let mut noncanonical = FIXTURE_TRACE.to_vec();
         noncanonical.push(b'\n');
-        assert!(validate_canonical_trace(&noncanonical).is_err());
+        assert!(validate_public_trace_bytes(&noncanonical).is_err());
         let mut without_version: Value = serde_json::from_slice(FIXTURE_TRACE).expect("trace JSON");
         without_version["resourceSpans"][0]["resource"]["attributes"]
             .as_array_mut()
             .expect("resource attributes")
             .retain(|attribute| attribute["key"] != "notary.normalizer.version");
         assert!(validate_trace_shape(&without_version).is_err());
+    }
+
+    #[test]
+    fn canonical_json_is_rfc_8785() {
+        // RFC 8785 sorts keys by UTF-16 code units and writes numbers the way
+        // ECMAScript does.
+        let value: Value = serde_json::from_str(
+            r#"{"\ufb01":3,"\ud83d\ude00":2,"b":[1.0,1e21,0.000001,1e-7,-0.0],"a":"\u001f/é"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(canonical_json(&value).unwrap()).unwrap(),
+            "{\"a\":\"\\u001f/é\",\"b\":[1,1e+21,0.000001,1e-7,0],\"😀\":2,\"ﬁ\":3}"
+        );
+    }
+
+    #[test]
+    fn canonical_json_refuses_integers_it_would_change() {
+        for exact in ["9007199254740992", "-9007199254740992", "1.5e300"] {
+            let value: Value = serde_json::from_str(exact).unwrap();
+            canonical_json(&value).unwrap();
+        }
+        for inexact in [
+            "9007199254740993",
+            "-9007199254740993",
+            "18446744073709551615",
+        ] {
+            let value: Value = serde_json::from_str(&format!("[{{\"id\":{inexact}}}]")).unwrap();
+            assert!(canonical_json(&value).is_err(), "{inexact}");
+        }
     }
 }
