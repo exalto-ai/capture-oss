@@ -12,8 +12,10 @@ Do not describe them interchangeably.
 
 ## Encrypted capture checkpoint
 
-Format: `ucp/capture-checkpoint/v1` inside the canonical vault envelope. Its
-signed receipt uses `ucp/capture-receipt/v1`.
+Format: `ucp/capture-checkpoint/v1`, BCS-encoded inside the vault envelope:
+the bytes `ucp/vault/v1\0`, a random 24-byte nonce, and the XChaCha20-Poly1305
+ciphertext under the organization's vault key. Its signed receipt uses
+`ucp/capture-receipt/v1`.
 
 The capture contains the client checkpoint and signed receipt required to
 complete private proof generation later. That checkpoint can reconstruct the

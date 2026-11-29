@@ -849,7 +849,9 @@ fn capture_receipt_message(receipt: &CaptureReceipt) -> Result<Vec<u8>> {
         connection_info: &receipt.connection_info,
         server_ephemeral_key: &receipt.server_ephemeral_key,
     })?;
-    let mut message = b"Notary capture receipt\0".to_vec();
+    // Domain separation keeps a capture receipt signature from verifying as
+    // any other message the notary key signs.
+    let mut message = b"UCP capture receipt\0".to_vec();
     message.extend_from_slice(&payload);
     Ok(message)
 }
