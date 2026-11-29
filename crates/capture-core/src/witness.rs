@@ -19,7 +19,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use hyper::{Request, Response, body::Incoming};
@@ -55,7 +56,8 @@ pub const WITNESS_RECEIPT_FORMAT: &str = "ucp/witness-receipt/v1";
 /// The notary buffers one exchange in memory to compute its redacted
 /// disclosure, so this bounds memory per concurrent Witnessed session.
 pub const DEFAULT_MAX_WITNESS_BYTES: usize = 64 << 20;
-const WITNESS_RECEIPT_DOMAIN: &[u8] = b"Undertext witness receipt\0";
+/// The protected header of every witness receipt.
+const WITNESS_RECEIPT_JWS_HEADER: &str = r#"{"alg":"ES256K"}"#;
 const RELAY_CHUNK_BYTES: usize = 16 << 10;
 /// Protocol-wide cap on one Witnessed frame. Relay data is chunked at
 /// `RELAY_CHUNK_BYTES`, so this bounds what a peer can make the other side
@@ -94,11 +96,36 @@ enum NotaryMessage {
 /// provider. It binds the SHA-256 of the redacted request and response, never
 /// the credential-bearing originals.
 ///
-/// It serializes with hexadecimal digests and signature, which is also its
-/// JSON form inside a Witnessed trace package (`evidence.witness`).
+/// The receipt is a JWS (RFC 7515) in flattened JSON serialization, signed
+/// with ES256K (RFC 8812) by the notary's secp256k1 key, so any JOSE
+/// implementation that supports ES256K can check it. Its payload is the JSON
+/// [`WitnessClaims`]. The JWS is also the content of a Witnessed package's
+/// `evidence.witness`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessReceipt {
+    claims: WitnessClaims,
+    jws: FlattenedJws,
+}
+
+/// A flattened JSON JWS with only a protected header, as base64url strings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WitnessReceipt {
+struct FlattenedJws {
+    payload: String,
+    protected: String,
+    signature: String,
+}
+
+impl FlattenedJws {
+    fn signing_input(&self) -> String {
+        format!("{}.{}", self.protected, self.payload)
+    }
+}
+
+/// The JSON payload of a [`WitnessReceipt`], with hexadecimal digests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WitnessClaims {
     format: String,
     server_name: String,
     connected_at_unix_ms: u64,
@@ -106,8 +133,6 @@ pub struct WitnessReceipt {
     request_disclosed_sha256: [u8; 32],
     #[serde(with = "hex_digest")]
     response_disclosed_sha256: [u8; 32],
-    #[serde(with = "hex_bytes")]
-    signature: Vec<u8>,
 }
 
 mod hex_digest {
@@ -131,90 +156,78 @@ mod hex_digest {
     }
 }
 
-mod hex_bytes {
-    use serde::{Deserialize as _, Deserializer, Serializer, de::Error as _};
-
-    pub(super) fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex::encode(value))
+impl Serialize for WitnessReceipt {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.jws.serialize(serializer)
     }
+}
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
-        hex::decode(String::deserialize(deserializer)?).map_err(D::Error::custom)
+impl<'de> Deserialize<'de> for WitnessReceipt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(FlattenedJws::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
 impl WitnessReceipt {
+    fn parse(jws: FlattenedJws) -> Result<Self> {
+        ensure!(
+            URL_SAFE_NO_PAD.decode(&jws.protected)? == WITNESS_RECEIPT_JWS_HEADER.as_bytes(),
+            "witness receipt must use the {WITNESS_RECEIPT_JWS_HEADER} JWS header"
+        );
+        let claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&jws.payload)?)
+            .context("parsing witness receipt claims")?;
+        ensure!(
+            URL_SAFE_NO_PAD.decode(&jws.signature)?.len() == 64,
+            "witness receipt signature must be 64 bytes"
+        );
+        Ok(Self { claims, jws })
+    }
+
     /// Encodes the receipt as the `evidence.witness` entry of a package.
-    pub fn to_evidence_json(&self) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec_pretty(self)?)
+    pub fn to_evidence_bytes(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec_pretty(&self.jws)?)
     }
 
     /// Decodes an `evidence.witness` entry. The result is untrusted until
     /// [`Self::verify`] succeeds.
-    pub fn from_evidence_json(bytes: &[u8]) -> Result<Self> {
+    pub fn from_evidence_bytes(bytes: &[u8]) -> Result<Self> {
         serde_json::from_slice(bytes).context("parsing witness receipt evidence")
     }
 
     /// Returns the SHA-256 of the redacted request the receipt binds.
     pub fn request_disclosed_sha256(&self) -> &[u8; 32] {
-        &self.request_disclosed_sha256
+        &self.claims.request_disclosed_sha256
     }
 
     /// Returns the SHA-256 of the redacted response the receipt binds.
     pub fn response_disclosed_sha256(&self) -> &[u8; 32] {
-        &self.response_disclosed_sha256
+        &self.claims.response_disclosed_sha256
     }
 
     /// Returns the provider host the notary connected to and authenticated
     /// with WebPKI.
     pub fn server_name(&self) -> &str {
-        &self.server_name
+        &self.claims.server_name
     }
 
     /// Returns the notary's clock when it opened the provider connection.
     pub fn connected_at_unix_ms(&self) -> u64 {
-        self.connected_at_unix_ms
+        self.claims.connected_at_unix_ms
     }
 
-    /// Verifies the receipt's format and signature against a trusted notary
-    /// SEC1 public key.
+    /// Verifies the receipt's format and its ES256K signature against a
+    /// trusted notary SEC1 public key.
     pub fn verify(&self, trusted_notary_key: &[u8]) -> Result<()> {
-        if self.format != WITNESS_RECEIPT_FORMAT {
-            bail!("unsupported witness receipt format: {}", self.format);
+        if self.claims.format != WITNESS_RECEIPT_FORMAT {
+            bail!("unsupported witness receipt format: {}", self.claims.format);
         }
         let key = VerifyingKey::from_sec1_bytes(trusted_notary_key)
             .context("invalid trusted notary public key")?;
-        let signature =
-            Signature::from_slice(&self.signature).context("invalid witness receipt signature")?;
-        key.verify(&witness_receipt_message(self)?, &signature)
+        let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(&self.jws.signature)?)
+            .context("invalid witness receipt signature")?;
+        key.verify(self.jws.signing_input().as_bytes(), &signature)
             .context("witness receipt signature did not verify")
     }
-}
-
-fn witness_receipt_message(receipt: &WitnessReceipt) -> Result<Vec<u8>> {
-    #[derive(Serialize)]
-    struct UnsignedReceipt<'a> {
-        format: &'a str,
-        server_name: &'a str,
-        connected_at_unix_ms: u64,
-        request_disclosed_sha256: [u8; 32],
-        response_disclosed_sha256: [u8; 32],
-    }
-
-    let payload = bcs::to_bytes(&UnsignedReceipt {
-        format: &receipt.format,
-        server_name: &receipt.server_name,
-        connected_at_unix_ms: receipt.connected_at_unix_ms,
-        request_disclosed_sha256: receipt.request_disclosed_sha256,
-        response_disclosed_sha256: receipt.response_disclosed_sha256,
-    })?;
-    // Domain separation keeps a witness signature from ever being accepted as
-    // a Proxy-TLS capture receipt or TLSNotary attestation from the same key.
-    let mut message = WITNESS_RECEIPT_DOMAIN.to_vec();
-    message.extend_from_slice(&payload);
-    Ok(message)
 }
 
 fn issue_witness_receipt(
@@ -224,17 +237,21 @@ fn issue_witness_receipt(
     request_disclosed: &[u8],
     response_disclosed: &[u8],
 ) -> Result<WitnessReceipt> {
-    let mut receipt = WitnessReceipt {
+    let claims = WitnessClaims {
         format: WITNESS_RECEIPT_FORMAT.to_owned(),
         server_name,
         connected_at_unix_ms,
         request_disclosed_sha256: Sha256::digest(request_disclosed).into(),
         response_disclosed_sha256: Sha256::digest(response_disclosed).into(),
-        signature: Vec::new(),
     };
-    let signature: Signature = signing_key.sign(&witness_receipt_message(&receipt)?);
-    receipt.signature = signature.to_bytes().to_vec();
-    Ok(receipt)
+    let mut jws = FlattenedJws {
+        payload: URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?),
+        protected: URL_SAFE_NO_PAD.encode(WITNESS_RECEIPT_JWS_HEADER),
+        signature: String::new(),
+    };
+    let signature: Signature = signing_key.sign(jws.signing_input().as_bytes());
+    jws.signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+    Ok(WitnessReceipt { claims, jws })
 }
 
 /// The redacted request and response of one Witnessed exchange and the
@@ -293,11 +310,11 @@ impl WitnessedExchange {
     }
 
     fn verify_unsigned_bindings(&self) -> Result<()> {
-        validate_provider_name(&self.provider_name, &self.receipt.server_name)?;
+        validate_provider_name(&self.provider_name, &self.receipt.claims.server_name)?;
         if <[u8; 32]>::from(Sha256::digest(&self.request_disclosed))
-            != self.receipt.request_disclosed_sha256
+            != self.receipt.claims.request_disclosed_sha256
             || <[u8; 32]>::from(Sha256::digest(&self.response_disclosed))
-                != self.receipt.response_disclosed_sha256
+                != self.receipt.claims.response_disclosed_sha256
         {
             bail!("witness receipt does not match the disclosed HTTP exchange");
         }
@@ -733,7 +750,7 @@ where
         drop(body_sender);
         let exchange = async {
             let (sent, received, receipt) = relay.await.context("witness relay task failed")??;
-            if receipt.server_name != server_name {
+            if receipt.server_name() != server_name {
                 bail!("witness receipt provider does not match the requested provider");
             }
             let (request_disclosed, response_disclosed) = witness_disclosure(&sent, &received)?;
@@ -1044,8 +1061,13 @@ mod tests {
         altered.response_disclosed[last] ^= 1;
         assert!(altered.verify(&trusted_key()).is_err());
 
+        // A payload naming another provider, under the original signature.
         let mut renamed = exchange.clone();
-        renamed.receipt.server_name = "api.openai.com".to_owned();
+        let mut claims = renamed.receipt.claims.clone();
+        claims.server_name = "api.openai.com".to_owned();
+        let mut jws = renamed.receipt.jws.clone();
+        jws.payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        renamed.receipt = WitnessReceipt::parse(jws).unwrap();
         assert!(renamed.verify(&trusted_key()).is_err());
     }
 
@@ -1064,44 +1086,54 @@ mod tests {
     }
 
     #[test]
-    fn signed_message_encoding_matches_the_documented_layout() {
-        // docs/artifact-formats.md documents this layout for
-        // independent verifiers; changing it changes the evidence contract.
+    fn receipt_is_a_standard_es256k_jws() {
+        // docs/artifact-formats.md documents this format for independent
+        // verifiers; changing it changes the evidence contract.
         let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
         let receipt =
             issue_witness_receipt(&key, "api.openai.com".to_owned(), 42, b"a", b"b").unwrap();
-        let mut expected = b"Undertext witness receipt\0".to_vec();
-        for text in [WITNESS_RECEIPT_FORMAT, "api.openai.com"] {
-            // A ULEB128 length is a single byte below 128.
-            assert!(text.len() < 128);
-            expected.push(text.len() as u8);
-            expected.extend_from_slice(text.as_bytes());
-        }
-        expected.extend_from_slice(&42u64.to_le_bytes());
-        expected.extend_from_slice(&Sha256::digest(b"a"));
-        expected.extend_from_slice(&Sha256::digest(b"b"));
-        assert_eq!(witness_receipt_message(&receipt).unwrap(), expected);
-
-        let json: serde_json::Value =
-            serde_json::from_slice(&receipt.to_evidence_json().unwrap()).unwrap();
+        let evidence = receipt.to_evidence_bytes().unwrap();
+        let jws: serde_json::Value = serde_json::from_slice(&evidence).unwrap();
+        let field = |name: &str| jws[name].as_str().unwrap().to_owned();
+        assert_eq!(jws.as_object().unwrap().len(), 3);
         assert_eq!(
-            json["request_disclosed_sha256"],
-            hex::encode(Sha256::digest(b"a"))
+            URL_SAFE_NO_PAD.decode(field("protected")).unwrap(),
+            br#"{"alg":"ES256K"}"#
         );
-        assert_eq!(json["signature"].as_str().unwrap().len(), 128);
+        let claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(field("payload")).unwrap()).unwrap();
         assert_eq!(
-            WitnessReceipt::from_evidence_json(&receipt.to_evidence_json().unwrap()).unwrap(),
-            receipt
+            claims,
+            serde_json::json!({
+                "format": WITNESS_RECEIPT_FORMAT,
+                "server_name": "api.openai.com",
+                "connected_at_unix_ms": 42,
+                "request_disclosed_sha256": hex::encode(Sha256::digest(b"a")),
+                "response_disclosed_sha256": hex::encode(Sha256::digest(b"b")),
+            })
         );
-    }
+        // ES256K: ECDSA over SHA-256 of the signing input, as 64-byte r || s.
+        let signature =
+            Signature::from_slice(&URL_SAFE_NO_PAD.decode(field("signature")).unwrap()).unwrap();
+        key.verifying_key()
+            .verify(
+                format!("{}.{}", field("protected"), field("payload")).as_bytes(),
+                &signature,
+            )
+            .unwrap();
 
-    #[test]
-    fn witness_signature_is_domain_separated_from_capture_receipts() {
-        let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
-        let receipt = issue_witness_receipt(&key, SERVER_DOMAIN.to_owned(), 1, b"a", b"b").unwrap();
-        let message = witness_receipt_message(&receipt).unwrap();
-        assert!(message.starts_with(WITNESS_RECEIPT_DOMAIN));
-        assert!(!message.starts_with(b"Notary capture receipt\0"));
+        let decoded = WitnessReceipt::from_evidence_bytes(&evidence).unwrap();
+        assert_eq!(decoded, receipt);
+        decoded
+            .verify(&key.verifying_key().to_sec1_bytes())
+            .unwrap();
+
+        let mut unsigned = jws.clone();
+        unsigned["protected"] = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#).into();
+        assert!(WitnessReceipt::from_evidence_bytes(unsigned.to_string().as_bytes()).is_err());
+        let mut unprotected = jws;
+        unprotected["header"] = serde_json::json!({"kid": "other"});
+        assert!(WitnessReceipt::from_evidence_bytes(unprotected.to_string().as_bytes()).is_err());
     }
 
     #[tokio::test]
