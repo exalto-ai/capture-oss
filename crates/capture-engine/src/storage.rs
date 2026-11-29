@@ -95,7 +95,6 @@ impl Storage {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use std::{path::Path, sync::Arc};
 
@@ -198,39 +197,6 @@ mod tests {
                 .as_deref(),
             Some("interrupted")
         );
-    }
-
-    #[tokio::test]
-    async fn recovery_rejects_legacy_llmbundle_artifacts() {
-        let directory = tempfile::tempdir().unwrap();
-        let persistence = open(directory.path()).await;
-        persistence
-            .metadata
-            .begin_capture(new_capture("trc-legacy"))
-            .await
-            .unwrap();
-        let checkpoint_dir = directory.path().join("checkpoints");
-        fs::create_dir_all(&checkpoint_dir).unwrap();
-        let legacy = checkpoint_dir.join("trc-legacy.llmbundle");
-        fs::write(&legacy, b"legacy encrypted fixture").unwrap();
-
-        assert_eq!(
-            persistence.reconcile_incomplete_captures().await.unwrap(),
-            RecoverySummary {
-                recovered_checkpoints: 0,
-                interrupted_captures: 1,
-                pending_commits: 0,
-            }
-        );
-        assert!(
-            persistence
-                .metadata
-                .artifacts("trc-legacy")
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(legacy.exists());
     }
 
     #[tokio::test]

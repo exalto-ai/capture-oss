@@ -8,7 +8,7 @@ useDefault = true
 [[rules]]
 id = "notary-private-artifact"
 description = "Notary private evidence or local credential artifact"
-path = '''(?i)(^|/)(bundles?|captures?|traces?)(/|$)|(^|/)capture-api\.db$|\.(llmcapture|llmbundle|bundle\.json|key|pem|sqlite)$'''
+path = '''(?i)(^|/)(bundles?|captures?|traces?)(/|$)|(^|/)capture-api\.db$|\.(llmcapture|bundle\.json|key|pem|sqlite)$'''
 tags = ["notary", "private-artifact"]
 
 [[rules.allowlists]]

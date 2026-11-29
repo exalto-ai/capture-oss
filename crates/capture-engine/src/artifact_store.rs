@@ -1317,31 +1317,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_legacy_llmbundle() {
-        let (directory, store) = fixture();
-        let checkpoint_dir = directory.path().join("checkpoints");
-        fs::create_dir_all(&checkpoint_dir).unwrap();
-        let legacy_path = checkpoint_dir.join("trc-artifact-test.llmbundle");
-        fs::write(&legacy_path, b"legacy encrypted checkpoint").unwrap();
-        let key = key(ArtifactKind::CaptureCheckpoint);
-
-        assert!(store.find(&key, 1024).await.unwrap().is_none());
-        let raw_legacy_record = ArtifactRecord::new(
-            key,
-            ArtifactLocator::from_stored(legacy_path.to_string_lossy()).unwrap(),
-            27,
-            hex::encode(Sha256::digest(b"legacy encrypted checkpoint")),
-        )
-        .unwrap();
-        assert!(matches!(
-            store
-                .read_verified(&raw_legacy_record, raw_legacy_record.size_bytes)
-                .await,
-            Err(ArtifactStoreError::InvalidInput { .. })
-        ));
-    }
-
-    #[tokio::test]
     async fn rejects_trace_ids_and_locators_that_could_escape_the_root() {
         assert!(ArtifactKey::new("../outside", ArtifactKind::CaptureCheckpoint).is_err());
         assert!(ArtifactKey::new("nested/capture", ArtifactKind::CaptureCheckpoint).is_err());

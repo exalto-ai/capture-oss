@@ -1,6 +1,6 @@
 # Runtime architecture and trust boundaries
 
-Notary makes one narrow provenance claim: the disclosed HTTP bytes came
+Undertext Capture makes one narrow provenance claim: the disclosed HTTP bytes came
 from a TLS connection to a named provider, as witnessed by a selected notary
 key, and the included OpenTelemetry trace is the deterministic normalization
 of those bytes.
@@ -20,7 +20,7 @@ seams, but those implementations are not part of this workspace.
 | `capture-server` | yes | shared vault key, PostgreSQL metadata, S3 artifacts | Proxies requests, captures private state, notarizes, and verifies on replicated deployments, with provider requests authenticated as organizations, authenticated administration, and an optional private customer API through which capture-api acts for any organization |
 | Dashboard | only safe metadata store fields and deliberately opened notarized disclosures | browser session preference | Uses the capture server's administration API |
 | `capture-notary` | no in Notarized sessions; yes, in memory only, in Witnessed sessions | signing key | Resolves the provider, relays encrypted TLS records or Witnessed plaintext, witnesses sessions, and completes proof work |
-| Model provider | yes | provider-owned | Serves an ordinary HTTPS request without a Notary integration |
+| Model provider | yes | provider-owned | Serves an ordinary HTTPS request without any Undertext Capture integration |
 | Artifact backend | encrypted capture or disclosed package bytes | private S3-compatible objects | Retains immutable artifacts after size and SHA-256 validation |
 | Independent verifier | disclosed package contents | chosen trust policy | Verifies a portable `.llmtrace` without contacting the provider or notary |
 
@@ -214,7 +214,7 @@ for the Registry, key rotation, and compromise.
 
 ## What the runtime does not prove
 
-Notary does not establish:
+Undertext Capture does not establish:
 
 - that a response is true, correct, safe, complete, or useful;
 - that a named person authored a prompt;

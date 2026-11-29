@@ -923,7 +923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exalto_admission_refusals_carry_their_code() {
+    async fn undertext_admission_refusals_carry_their_code() {
         let (_, record) = notary_record(1);
         let registry = registry_document(&[&record]);
         for (status, code) in [
@@ -953,7 +953,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreachable_exalto_api_is_unavailable() {
+    async fn an_unreachable_undertext_api_is_unavailable() {
         let error = Notary::undertext_at("http://127.0.0.1:1", None)
             .await
             .unwrap_err();

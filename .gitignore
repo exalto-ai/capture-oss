@@ -9,7 +9,6 @@
 /traces/
 /.capture-server-cluster/
 *.llmcapture
-*.llmbundle
 *.key
 *.pem
 *.sqlite

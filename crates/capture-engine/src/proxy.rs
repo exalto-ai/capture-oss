@@ -300,7 +300,7 @@ fn proxy_error_response(error: &anyhow::Error) -> Response {
         return (
             StatusCode::BAD_GATEWAY,
             [("content-type", "application/json")],
-            r#"{"error":{"message":"Notary proxy request failed"}}"#,
+            r#"{"error":{"message":"capture proxy request failed"}}"#,
         )
             .into_response();
     };
@@ -353,7 +353,7 @@ fn provider_route_not_found_response() -> Response {
     (
         StatusCode::NOT_FOUND,
         [("content-type", "application/json")],
-        r#"{"error":{"message":"an enabled Notary provider path is required"}}"#,
+        r#"{"error":{"message":"an enabled provider path is required"}}"#,
     )
         .into_response()
 }
@@ -632,7 +632,7 @@ async fn handle_inner(ctx: CaptureContext, request: Request) -> Result<Response>
                 }
                 Ok(Err(error)) => {
                     let _ = capture_entry.fail("capture_error").await;
-                    tracing::warn!(%error, "stream ended without a Notary capture checkpoint")
+                    tracing::warn!(%error, "stream ended without a capture checkpoint")
                 }
                 Err(error) => {
                     let _ = capture_entry.fail("capture_task_error").await;
@@ -2379,7 +2379,7 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(
             body,
-            Bytes::from_static(br#"{"error":{"message":"Notary proxy request failed"}}"#)
+            Bytes::from_static(br#"{"error":{"message":"capture proxy request failed"}}"#)
         );
     }
 }

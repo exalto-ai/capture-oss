@@ -848,7 +848,7 @@ async fn proxy(State(state): State<AppState>, mut request: Request) -> Response 
             );
             return proxy_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Notary proxy request failed",
+                "capture proxy request failed",
             );
         }
     };
