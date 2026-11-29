@@ -16,7 +16,7 @@ use rand::Rng as _;
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroize;
 
-const CHECKPOINT_ENVELOPE_MAGIC: &[u8] = b"NTRYV1";
+const CHECKPOINT_ENVELOPE_MAGIC: &[u8] = b"ucp/vault/v1\0";
 /// Separates organization vault keys from every other use of the cluster key.
 const ORGANIZATION_VAULT_LABEL: &[u8] = b"ucp/organization-vault/v1\0";
 /// Private 32-byte key file shared by every replica in cluster mode.
@@ -146,7 +146,7 @@ impl Vault {
         if !encrypted.starts_with(CHECKPOINT_ENVELOPE_MAGIC)
             || encrypted.len() < CHECKPOINT_ENVELOPE_MAGIC.len() + 24
         {
-            bail!("capture checkpoint is not encrypted with a Notary vault");
+            bail!("capture checkpoint is not a vault envelope");
         }
         let (nonce, ciphertext) = encrypted[CHECKPOINT_ENVELOPE_MAGIC.len()..].split_at(24);
         XChaCha20Poly1305::new((&self.key).into())
