@@ -575,7 +575,7 @@ impl Seek for CanonicalComparisonWriter<'_> {
 fn require_plain_directory(package: &Path) -> Result<()> {
     if package
         .extension()
-        .is_some_and(|extension| extension == "llmcapture" || extension == "llmbundle")
+        .is_some_and(|extension| extension == "llmcapture")
     {
         bail!("encrypted capture files cannot be shared; notarize the capture first");
     }

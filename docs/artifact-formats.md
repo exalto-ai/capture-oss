@@ -1,6 +1,6 @@
 # Artifact formats and verification
 
-Notary uses three artifacts with different privacy and trust properties.
+Undertext Capture uses three artifacts with different privacy and trust properties.
 Do not describe them interchangeably.
 
 | Artifact | Location | Contains proof? | Shareable? |
@@ -24,8 +24,7 @@ therefore more sensitive than the notarized package.
 
 A successful vault decrypt or capture parse proves only local structural
 usability. It does not authenticate the provider response to another party.
-Never upload, share, or log a `.llmcapture`. Pre-cutover `.llmbundle` and
-checkpoint formats are rejected rather than migrated.
+Never upload, share, or log a `.llmcapture`.
 
 ## Notarized trace package
 
