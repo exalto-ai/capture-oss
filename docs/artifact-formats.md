@@ -99,15 +99,17 @@ evidence, not a human-readable receipt.
 
 ### `evidence.witness`
 
-Present only in a Witnessed package. Contains the JSON
-`ucp/witness-receipt/v1` receipt: `format`, `server_name`,
-`connected_at_unix_ms`, and the hexadecimal `request_disclosed_sha256`,
-`response_disclosed_sha256`, and secp256k1 `signature`. The signature is a
-64-byte ECDSA signature over SHA-256 of `Undertext witness receipt\0` followed by
-the [BCS](https://github.com/serde-tools/bcs) encoding of the other five fields
-in that order (strings as a ULEB128 length and UTF-8 bytes, the time as a
-little-endian `u64`, each digest as 32 raw bytes). The prefix keeps a witness signature from ever
-verifying as a capture receipt or TLSNotary attestation from the same key.
+Present only in a Witnessed package. Contains the `ucp/witness-receipt/v1`
+receipt as a JWS ([RFC 7515](https://www.rfc-editor.org/rfc/rfc7515)) in
+flattened JSON serialization: `protected`, `payload` and `signature`, with no
+unprotected header. The protected header is exactly `{"alg":"ES256K"}`
+([RFC 8812](https://www.rfc-editor.org/rfc/rfc8812)), so the signature is an
+ECDSA secp256k1 signature by the notary key over SHA-256 of
+`protected.payload`. The payload is a JSON object with `format`,
+`server_name`, `connected_at_unix_ms`, and the hexadecimal
+`request_disclosed_sha256` and `response_disclosed_sha256`. Any JOSE library
+that supports ES256K can check the signature; a verifier must then require the
+header, the format, and that the digests match the disclosed entries.
 
 ### `manifest.json`
 

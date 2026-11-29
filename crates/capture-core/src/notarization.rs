@@ -171,7 +171,7 @@ pub fn build_witnessed_trace_package_bytes(
     validate_trace_id(&trace_id)?;
     exchange.verify(trusted_notary_key)?;
     let receipt = exchange.receipt();
-    let evidence = receipt.to_evidence_json()?;
+    let evidence = receipt.to_evidence_bytes()?;
     let capture = TraceEvidence {
         manifest: TraceEvidenceManifest {
             format: WITNESS_EVIDENCE_FORMAT.to_owned(),
@@ -234,7 +234,7 @@ fn verify_witnessed_value(
     if manifest.notary.public_key != hex::encode(trusted_notary_key) {
         bail!("witness receipt was not signed by the trusted notary key");
     }
-    let receipt = WitnessReceipt::from_evidence_json(&capture.evidence)?;
+    let receipt = WitnessReceipt::from_evidence_bytes(&capture.evidence)?;
     receipt.verify(trusted_notary_key)?;
     if receipt.request_disclosed_sha256().as_slice()
         != sha2::Sha256::digest(&capture.request_disclosed).as_slice()
