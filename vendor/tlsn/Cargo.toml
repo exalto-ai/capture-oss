@@ -119,15 +119,14 @@ ipnet = { version = "2.11" }
 inventory = { version = "0.3" }
 itybity = { version = "0.2" }
 js-sys = { version = "0.3" }
-k256 = { version = "0.13" }
+k256 = { version = "0.14" }
 once_cell = { version = "1.19" }
 opaque-debug = { version = "0.3" }
-p256 = { version = "0.13" }
+p256 = { version = "0.14" }
 pin-project-lite = { version = "0.2" }
 rand = { version = "0.10" }
 rand_chacha = { version = "0.10" }
 rand_core = { version = "0.10" }
-rand06-compat = { version = "0.2" }
 rayon = { version = "1.10" }
 regex = { version = "1.10" }
 ring = { version = "0.17" }

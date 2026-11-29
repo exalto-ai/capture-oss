@@ -34,6 +34,14 @@ private keys (`*.key`) under `crates/server-fixture/` and
    wire protocol. The check runs inside the tlsn session, so it only helps
    while upstream's session and mux framing still interoperate. Deferred
    finalization does not run it.
+6. **RustCrypto curve crates 0.14.** `k256` and `p256` 0.13 depend on
+   `crypto-bigint` 0.5, whose supposedly constant-time arithmetic can take
+   secret-dependent branches (RUSTSEC-2026-0387). The notary's attestation
+   signer and the MPC key exchange now use 0.14, with its renamed SEC1 point
+   API and `Generate` trait. SEC1 points, signatures and serialized public
+   keys keep their encodings, so the wire protocol is unchanged.
+   `Cargo.toml`, `attestation/src/signing.rs`, `components/key-exchange/`,
+   `mpc-tls/src/leader.rs`.
 
 ## Client and notary compatibility
 
