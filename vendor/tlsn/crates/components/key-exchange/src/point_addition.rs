@@ -10,14 +10,14 @@ use crate::{KeyExchangeError, Role};
 use mpz_common::{Context, Flush};
 use mpz_fields::{Field, p256::P256};
 use mpz_share_conversion::{AdditiveToMultiplicative, MultiplicativeToAdditive, ShareConvert};
-use p256::EncodedPoint;
+use p256::Sec1Point;
 
 /// Derives the x-coordinate share of an elliptic curve point.
 pub(crate) async fn derive_x_coord_share<C>(
     ctx: &mut Context,
     role: Role,
     converter: &mut C,
-    share: EncodedPoint,
+    share: Sec1Point,
 ) -> Result<P256, KeyExchangeError>
 where
     C: ShareConvert<P256> + Flush + Send,
@@ -73,7 +73,7 @@ where
 }
 
 /// Decomposes the x and y coordinates of a SEC1 encoded point.
-fn decompose_point(point: EncodedPoint) -> Result<[P256; 2], KeyExchangeError> {
+fn decompose_point(point: Sec1Point) -> Result<[P256; 2], KeyExchangeError> {
     // Coordinates are stored as big-endian bytes.
     let mut x: [u8; 32] = (*point
         .x()
@@ -103,8 +103,8 @@ mod tests {
     use mpz_fields::{Field, p256::P256};
     use mpz_share_conversion::ideal::ideal_share_convert;
     use p256::{
-        EncodedPoint, NonZeroScalar, ProjectivePoint, PublicKey,
-        elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint},
+        NonZeroScalar, ProjectivePoint, PublicKey, Sec1Point,
+        elliptic_curve::sec1::{FromSec1Point, ToSec1Point},
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 
@@ -146,21 +146,21 @@ mod tests {
         let x: [u8; 32] = p256[0].to_be_bytes().try_into().unwrap();
         let y: [u8; 32] = p256[1].to_be_bytes().try_into().unwrap();
 
-        let p = EncodedPoint::from_affine_coordinates(&x.into(), &y.into(), false);
+        let p = Sec1Point::from_affine_coordinates(&x.into(), &y.into(), false);
 
         assert_eq!(p_expected, p);
     }
 
-    fn curve_point_from_be_bytes(bytes: [u8; 32]) -> EncodedPoint {
+    fn curve_point_from_be_bytes(bytes: [u8; 32]) -> Sec1Point {
         let scalar = NonZeroScalar::from_repr(bytes.into()).unwrap();
         let pk = PublicKey::from_secret_scalar(&scalar);
-        pk.to_encoded_point(false)
+        pk.to_sec1_point(false)
     }
 
-    fn add_curve_points(p1: &EncodedPoint, p2: &EncodedPoint) -> EncodedPoint {
-        let p1 = ProjectivePoint::from_encoded_point(p1).unwrap();
-        let p2 = ProjectivePoint::from_encoded_point(p2).unwrap();
+    fn add_curve_points(p1: &Sec1Point, p2: &Sec1Point) -> Sec1Point {
+        let p1 = ProjectivePoint::from_sec1_point(p1).unwrap();
+        let p2 = ProjectivePoint::from_sec1_point(p2).unwrap();
         let p = p1 + p2;
-        p.to_encoded_point(false)
+        p.to_sec1_point(false)
     }
 }
