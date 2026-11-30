@@ -540,6 +540,7 @@ function shiftOperation(operation: Operation, offset: number): Operation {
 const providerHosts: Record<string, string> = {
   anthropic: 'api.anthropic.com',
   deepseek: 'api.deepseek.com',
+  'gcp.gemini': 'generativelanguage.googleapis.com',
   openai: 'api.openai.com',
   openrouter: 'openrouter.ai',
 };
@@ -892,6 +893,14 @@ export function createFixtureApi(): AdminApi {
           'OpenAI-compatible Chat Completions',
           '/openrouter',
           '/openrouter/api/v1',
+        ],
+        [
+          'gemini',
+          'Gemini',
+          'generativelanguage.googleapis.com',
+          'OpenAI-compatible Chat Completions',
+          '/gemini',
+          '/gemini/v1beta/openai',
         ],
       ].map(([id, name, host, client_api, route_prefix, proxy_path]) => ({
         id,

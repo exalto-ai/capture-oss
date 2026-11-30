@@ -640,6 +640,7 @@ impl CapturedConfig {
             ("anthropic", &self.providers.anthropic),
             ("deepseek", &self.providers.deepseek),
             ("openrouter", &self.providers.openrouter),
+            ("gemini", &self.providers.gemini),
         ];
         let mut prefixes: Vec<(&str, &str)> = Vec::new();
         for (name, provider) in routes {
@@ -1094,6 +1095,7 @@ mod tests {
         assert!(config.providers.anthropic.enabled);
         assert!(config.providers.deepseek.enabled);
         assert!(config.providers.openrouter.enabled);
+        assert!(config.providers.gemini.enabled);
         assert_eq!(config.metadata.prompt_preview_chars, 1_000);
         assert!(config.metadata.full_text_search);
         assert_eq!(config.metadata.postgres, PostgresMetadataConfig::default());

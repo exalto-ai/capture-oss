@@ -233,7 +233,9 @@ impl fmt::Debug for Notary {
 
 /// A provider request. Only `POST` to a supported provider's HTTPS origin can
 /// be captured: `api.openai.com`, `chatgpt.com` (Codex's responses paths
-/// only), `api.anthropic.com`, `api.deepseek.com` or `openrouter.ai`.
+/// only), `api.anthropic.com`, `api.deepseek.com`, `openrouter.ai` or
+/// `generativelanguage.googleapis.com` (Gemini's OpenAI-compatible chat
+/// endpoint only).
 #[derive(Clone)]
 pub struct Request {
     pub method: Method,

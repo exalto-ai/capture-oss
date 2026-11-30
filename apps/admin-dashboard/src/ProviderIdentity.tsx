@@ -4,6 +4,8 @@ import './provider-identity.css';
 const providerIcons = {
   anthropic: new URL('./assets/providers/anthropic.svg', import.meta.url).href,
   deepseek: new URL('./assets/providers/deepseek.svg', import.meta.url).href,
+  gemini: new URL('./assets/providers/gemini.svg', import.meta.url).href,
+  'gcp.gemini': new URL('./assets/providers/gemini.svg', import.meta.url).href,
   openai: new URL('./assets/providers/openai.svg', import.meta.url).href,
   openrouter: new URL('./assets/providers/openrouter.svg', import.meta.url).href,
 } as const;

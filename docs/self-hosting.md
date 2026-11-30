@@ -12,7 +12,8 @@ cargo run -p capture-notary -- \
   --allow-host chatgpt.com \
   --allow-host api.anthropic.com \
   --allow-host api.deepseek.com \
-  --allow-host openrouter.ai
+  --allow-host openrouter.ai \
+  --allow-host generativelanguage.googleapis.com
 ```
 
 The server prints its compressed SEC1 public key. You can inspect the key without starting either listener:

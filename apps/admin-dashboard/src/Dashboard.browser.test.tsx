@@ -588,7 +588,7 @@ describe('Notary admin dashboard', () => {
           heading.textContent?.trim(),
         ),
       )
-      .toEqual(['OpenAI', 'Anthropic', 'DeepSeek', 'OpenRouter']);
+      .toEqual(['OpenAI', 'Anthropic', 'DeepSeek', 'OpenRouter', 'Gemini']);
     await expect
       .element(page.getByRole('heading', { name: 'OpenAI Codex' }))
       .not.toBeInTheDocument();

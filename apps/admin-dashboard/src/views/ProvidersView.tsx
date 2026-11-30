@@ -11,6 +11,7 @@ type ProviderRoute = Awaited<ReturnType<AdminApi['providers']>>['providers'][num
 const apiKeyEnvironment: Record<string, string> = {
   anthropic: 'ANTHROPIC_API_KEY',
   deepseek: 'DEEPSEEK_API_KEY',
+  gemini: 'GEMINI_API_KEY',
   openai: 'OPENAI_API_KEY',
   openrouter: 'OPENROUTER_API_KEY',
 };
@@ -19,6 +20,9 @@ function setupNote(providerId: string) {
   if (providerId === 'openai') return 'Use this URL with OpenAI Responses or Chat Completions.';
   if (providerId === 'anthropic') {
     return 'Use this URL with the Anthropic Messages SDK when authenticating with an API key.';
+  }
+  if (providerId === 'gemini') {
+    return 'Use this URL with the OpenAI client and a Gemini API key.';
   }
   if (providerId === 'openrouter') {
     return 'Keep the OpenRouter model namespace in the originating client.';

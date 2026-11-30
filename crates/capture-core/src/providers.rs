@@ -30,7 +30,12 @@ pub const CODEX_PATHS: &[&str] = &[
     "/backend-api/codex/responses/compact",
 ];
 
-pub const PROVIDER_HOSTS: [ProviderHost; 5] = [
+/// Gemini's OpenAI-compatible chat endpoint. It authenticates with a bearer
+/// token like the other OpenAI-compatible providers, and the native Gemini API
+/// paths are not capture targets.
+pub const GEMINI_PATHS: &[&str] = &["/v1beta/openai/chat/completions"];
+
+pub const PROVIDER_HOSTS: [ProviderHost; 6] = [
     ProviderHost {
         name: "openai",
         host: "api.openai.com",
@@ -55,6 +60,12 @@ pub const PROVIDER_HOSTS: [ProviderHost; 5] = [
         name: "openrouter",
         host: "openrouter.ai",
         paths: None,
+    },
+    // OpenTelemetry's gen_ai.provider.name for the Gemini API.
+    ProviderHost {
+        name: "gcp.gemini",
+        host: "generativelanguage.googleapis.com",
+        paths: Some(GEMINI_PATHS),
     },
 ];
 
@@ -102,7 +113,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hosts_match_without_case_and_only_codex_paths_are_pinned() {
+    fn hosts_match_without_case_and_only_codex_and_gemini_paths_are_pinned() {
         let codex = provider_host("ChatGPT.com").unwrap();
         assert!(codex.allows_path("/backend-api/codex/responses"));
         assert!(!codex.allows_path("/backend-api/conversation"));
@@ -111,6 +122,10 @@ mod tests {
                 .unwrap()
                 .allows_path("/v1/anything")
         );
+        let gemini = provider_host("generativelanguage.googleapis.com").unwrap();
+        assert_eq!(gemini.name, "gcp.gemini");
+        assert!(gemini.allows_path("/v1beta/openai/chat/completions"));
+        assert!(!gemini.allows_path("/v1beta/models/gemini-2.5-flash:generateContent"));
         assert!(provider_host("example.com").is_none());
         assert!(provider_host("api.openai.com.").is_none());
     }

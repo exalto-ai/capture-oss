@@ -34,9 +34,10 @@ provider credential. Choose a mode per call:
 
 `verify` checks a `.llmtrace` offline against the notary's key, without
 contacting the provider or the notary. Only `POST` requests to
-`api.openai.com`, `chatgpt.com`, `api.anthropic.com`, `api.deepseek.com` and
-`openrouter.ai` can be captured, and only a successful (2xx) response can be
-sealed.
+`api.openai.com`, `chatgpt.com`, `api.anthropic.com`, `api.deepseek.com`,
+`openrouter.ai` and `generativelanguage.googleapis.com` (Gemini's
+OpenAI-compatible chat endpoint) can be captured, and only a successful (2xx)
+response can be sealed.
 
 ## Notaries
 

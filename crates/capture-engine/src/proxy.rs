@@ -1319,7 +1319,11 @@ fn request_preview_metadata(
         .map(str::to_owned);
     let mut preview = LimitedText::new(maximum_preview_chars);
     match provider {
-        Provider::Openai | Provider::OpenaiCodex | Provider::Deepseek | Provider::Openrouter => {
+        Provider::Openai
+        | Provider::OpenaiCodex
+        | Provider::Deepseek
+        | Provider::Openrouter
+        | Provider::Gemini => {
             append_messages(&mut preview, value.get("messages"));
             append_messages(&mut preview, value.get("input"));
         }
@@ -1559,7 +1563,11 @@ fn append_response_text(
                 append_text_value(preview, value.get("content"));
             }
         }
-        Provider::Openai | Provider::OpenaiCodex | Provider::Deepseek | Provider::Openrouter => {
+        Provider::Openai
+        | Provider::OpenaiCodex
+        | Provider::Deepseek
+        | Provider::Openrouter
+        | Provider::Gemini => {
             if streaming {
                 if let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) {
                     for choice in choices {

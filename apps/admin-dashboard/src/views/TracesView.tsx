@@ -148,6 +148,7 @@ const TRACE_TITLE_LIMIT = 80;
 const providerNames: Record<string, string> = {
   anthropic: 'Anthropic',
   deepseek: 'DeepSeek',
+  'gcp.gemini': 'Gemini',
   openai: 'OpenAI',
   openrouter: 'OpenRouter',
 };
@@ -520,11 +521,13 @@ export function TracesView({
               <AxisSelect
                 ariaLabel="Provider filter"
                 placeholder="All providers"
-                data={['openai', 'anthropic', 'deepseek', 'openrouter'].map((value) => ({
-                  value,
-                  label: providerDisplayName(value),
-                  content: <ProviderIdentity provider={value} />,
-                }))}
+                data={['openai', 'anthropic', 'gcp.gemini', 'deepseek', 'openrouter'].map(
+                  (value) => ({
+                    value,
+                    label: providerDisplayName(value),
+                    content: <ProviderIdentity provider={value} />,
+                  }),
+                )}
                 value={provider}
                 onChange={setProvider}
               />
