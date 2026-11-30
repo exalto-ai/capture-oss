@@ -42,6 +42,13 @@ private keys (`*.key`) under `crates/server-fixture/` and
    keys keep their encodings, so the wire protocol is unchanged.
    `Cargo.toml`, `attestation/src/signing.rs`, `components/key-exchange/`,
    `mpc-tls/src/leader.rs`.
+7. **Bounded Proxy-TLS relay.** `Verifier::run_bounded` gives the notary a
+   shared wire-byte limit across both relay directions. `InspectReader`
+   rejects excess traffic before forwarding or recording it, so an admitted
+   client cannot fill transcript buffers before Capture checks authenticated
+   application bytes. `tlsn/src/{proxy,verifier}.rs`. This is a local policy
+   check and does not change the wire format. Budget exhaustion is fatal in
+   either direction, even while waiting for the prover to finish.
 
 ## Client and notary compatibility
 

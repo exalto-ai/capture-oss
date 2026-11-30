@@ -8,9 +8,8 @@ pub use tlsn_core::{VerifierOutput, webpki::ServerCertVerifier};
 use crate::{
     Error, Mpc, PROXY_STREAM_PREFIX, Proxy, Result,
     deps::{VerifierDeps, VerifierMpcDeps, VerifierProxyDeps},
-    future::{Aux, poll_with},
-    msg::{ProveRequestMsg, ProxyFinished, Response, TlsCommitRequestMsg},
-    proxy::InspectReader,
+    msg::{ProveRequestMsg, Response, TlsCommitRequestMsg},
+    proxy::{InspectReader, is_wire_limit_error},
     session::SessionClosure,
     tag::verify_tags_streaming,
     transcript_internal::commit::hash::supports_streaming_hash_alg,
@@ -23,7 +22,10 @@ use futures::{
 use mpz_common::Context;
 use rangeset::{ops::Set, set::RangeSet};
 use serio::{SinkExt, stream::IoStreamExt};
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+    marker::PhantomData,
+    sync::{Arc, atomic::AtomicUsize},
+};
 use tlsn_core::{
     config::{
         prove::ProveRequest,
@@ -411,17 +413,99 @@ type ProxyForwardFuture<'a> =
 type FusedProxyForward<'a> = futures::future::Fuse<ProxyForwardFuture<'a>>;
 
 /// The first event observed while forwarding proxy traffic.
-enum FirstProxyEvent<'a> {
+enum FirstProxyEvent<'a, T> {
     /// The prover signalled that the server read side is finished.
-    Finished(
-        Result<ProxyFinished>,
-        FusedProxyForward<'a>,
-        FusedProxyForward<'a>,
-    ),
+    Finished(Result<T>, FusedProxyForward<'a>, FusedProxyForward<'a>),
     /// p2s completed first; s2p remains.
     ProverToServer(std::io::Result<()>, FusedProxyForward<'a>),
     /// s2p completed first; p2s remains.
     ServerToProver(std::io::Result<()>, FusedProxyForward<'a>),
+}
+
+// A wire-budget failure is fatal; ordinary server transport failures retain
+// the existing half-close behavior so the prover can finish its transcript.
+fn check_server_forward_result(result: std::io::Result<()>) -> Result<()> {
+    if let Err(err) = result {
+        if is_wire_limit_error(&err) {
+            return Err(Error::io()
+                .with_msg("proxy traffic forwarding failed")
+                .with_source(err));
+        }
+        debug!("server forwarding ended early: {err}");
+    }
+    Ok(())
+}
+
+async fn finish_proxy<T>(
+    finished: impl std::future::Future<Output = Result<T>>,
+    p2s: ProxyForwardFuture<'_>,
+    s2p: ProxyForwardFuture<'_>,
+) -> Result<T> {
+    let mut finished = Box::pin(finished);
+    let first = {
+        let mut p2s = p2s.fuse();
+        let mut s2p = s2p.fuse();
+        let mut finished = finished.as_mut().fuse();
+
+        futures::select_biased! {
+            res = &mut finished => FirstProxyEvent::Finished(res, p2s, s2p),
+            res = &mut p2s => FirstProxyEvent::ProverToServer(res, s2p),
+            res = &mut s2p => FirstProxyEvent::ServerToProver(res, p2s),
+        }
+    };
+
+    match first {
+        FirstProxyEvent::Finished(finished_result, p2s, _s2p) => {
+            let finished_msg = finished_result?;
+
+            // The prover signalled that the server read side is
+            // finished. s2p is no longer needed, but p2s may still
+            // contain queued prover data that must be drained.
+            let p2s = async {
+                p2s.await.map_err(|err| {
+                    Error::io()
+                        .with_msg("proxy traffic forwarding failed")
+                        .with_source(err)
+                })
+            };
+            p2s.await?;
+            Ok(finished_msg)
+        }
+        FirstProxyEvent::ProverToServer(result, s2p) => {
+            // p2s completed first; a p2s failure is fatal.
+            result.map_err(|err| {
+                Error::io()
+                    .with_msg("proxy traffic forwarding failed")
+                    .with_source(err)
+            })?;
+
+            // Keep forwarding server data until the prover
+            // signals that the server read side is finished.
+            match select(finished, s2p).await {
+                Either::Left((result, _s2p)) => result,
+                Either::Right((result, finished)) => {
+                    check_server_forward_result(result)?;
+                    finished.await
+                }
+            }
+        }
+        FirstProxyEvent::ServerToProver(result, p2s) => {
+            // s2p completed first. Its error does not imply the
+            // server is closed, so leave p2s running.
+            check_server_forward_result(result)?;
+
+            // Both the completion signal and p2s EOF are required.
+            let p2s = async {
+                p2s.await.map_err(|err| {
+                    Error::io()
+                        .with_msg("proxy traffic forwarding failed")
+                        .with_source(err)
+                })
+            };
+            let (finished_result, ()) = futures::try_join!(finished, p2s)?;
+            Ok(finished_result)
+        }
+    }
 }
 
 impl Verifier<state::CommitAccepted<Proxy>> {
@@ -438,9 +522,37 @@ impl Verifier<state::CommitAccepted<Proxy>> {
     where
         T: AsyncRead + AsyncWrite + Send + Unpin,
     {
+        self.run_with_wire_limit(server_socket, None).await
+    }
+
+    /// Runs Proxy-TLS with a shared upper bound on relayed bytes in both
+    /// directions. The limit is checked before traffic is buffered or forwarded.
+    pub async fn run_bounded<T>(
+        self,
+        server_socket: T,
+        max_wire_bytes: usize,
+    ) -> Result<Verifier<state::Committed>>
+    where
+        T: AsyncRead + AsyncWrite + Send + Unpin,
+    {
+        if max_wire_bytes == 0 {
+            return Err(Error::user().with_msg("Proxy-TLS wire limit must be non-zero"));
+        }
+        self.run_with_wire_limit(server_socket, Some(max_wire_bytes))
+            .await
+    }
+
+    async fn run_with_wire_limit<T>(
+        self,
+        server_socket: T,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<Verifier<state::Committed>>
+    where
+        T: AsyncRead + AsyncWrite + Send + Unpin,
+    {
         let closure = self.closure.clone();
         match select(
-            Box::pin(self.run_inner(server_socket)),
+            Box::pin(self.run_inner(server_socket, max_wire_bytes)),
             Box::pin(closure.closed()),
         )
         .await
@@ -452,7 +564,11 @@ impl Verifier<state::CommitAccepted<Proxy>> {
         }
     }
 
-    async fn run_inner<T>(self, server_socket: T) -> Result<Verifier<state::Committed>>
+    async fn run_inner<T>(
+        self,
+        server_socket: T,
+        max_wire_bytes: Option<usize>,
+    ) -> Result<Verifier<state::Committed>>
     where
         T: AsyncRead + AsyncWrite + Send + Unpin,
     {
@@ -463,6 +579,7 @@ impl Verifier<state::CommitAccepted<Proxy>> {
 
         let mut sent_buf = Vec::new();
         let mut recv_buf = Vec::new();
+        let remaining_wire_bytes = max_wire_bytes.map(|limit| Arc::new(AtomicUsize::new(limit)));
 
         info!("starting Proxy-TLS");
 
@@ -478,8 +595,10 @@ impl Verifier<state::CommitAccepted<Proxy>> {
         let conn_time = {
             let mut prover_write = prover_write;
             let mut server_write = server_write;
-            let mut prover_reader = InspectReader::new(prover_read, &mut sent_buf);
-            let mut server_reader = InspectReader::new(server_read, &mut recv_buf);
+            let mut prover_reader =
+                InspectReader::new(prover_read, &mut sent_buf, remaining_wire_bytes.clone());
+            let mut server_reader =
+                InspectReader::new(server_read, &mut recv_buf, remaining_wire_bytes);
 
             let p2s: ProxyForwardFuture<'_> = Box::pin(async {
                 // The server can close its read side while the prover is still
@@ -507,91 +626,16 @@ impl Verifier<state::CommitAccepted<Proxy>> {
             });
             let s2p: ProxyForwardFuture<'_> = Box::pin(async {
                 let result = futures::io::copy(&mut server_reader, &mut prover_write).await;
+                if result.as_ref().is_err_and(is_wire_limit_error) {
+                    return result.map(|_| ());
+                }
                 if let Err(err) = prover_write.close().await {
                     log_proxy_close_error("prover", &err);
                 }
                 result.map(|_| ())
             });
 
-            {
-                let first = {
-                    let mut p2s = p2s.fuse();
-                    let mut s2p = s2p.fuse();
-                    let mut finished = Box::pin(verifier.wait_finished()).fuse();
-
-                    futures::select_biased! {
-                        res = &mut finished => FirstProxyEvent::Finished(res, p2s, s2p),
-                        res = &mut p2s => FirstProxyEvent::ProverToServer(res, s2p),
-                        res = &mut s2p => FirstProxyEvent::ServerToProver(res, p2s),
-                    }
-                };
-
-                match first {
-                    FirstProxyEvent::Finished(finished_result, p2s, _s2p) => {
-                        finished_msg = finished_result?;
-
-                        // The prover signalled that the server read side is
-                        // finished. s2p is no longer needed, but p2s may still
-                        // contain queued prover data that must be drained.
-                        let p2s = async {
-                            p2s.await.map_err(|err| {
-                                Error::io()
-                                    .with_msg("proxy traffic forwarding failed")
-                                    .with_source(err)
-                            })
-                        };
-                        p2s.await?;
-                    }
-                    FirstProxyEvent::ProverToServer(result, s2p) => {
-                        // p2s completed first; a p2s failure is fatal.
-                        result.map_err(|err| {
-                            Error::io()
-                                .with_msg("proxy traffic forwarding failed")
-                                .with_source(err)
-                        })?;
-
-                        // Keep forwarding server data until the prover
-                        // signals that the server read side is finished.
-                        let (finished_result, s2p) = poll_with(verifier.wait_finished(), s2p).await;
-                        finished_msg = finished_result?;
-
-                        match s2p {
-                            Aux::Pending(future) => {
-                                debug!(
-                                    "server forwarding still in progress after the prover finished"
-                                );
-                                drop(future);
-                            }
-                            Aux::Completed(result) => {
-                                if let Err(err) = result {
-                                    debug!(
-                                        "server forwarding ended with an error after the prover finished: {err}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    FirstProxyEvent::ServerToProver(result, p2s) => {
-                        // s2p completed first. Its error does not imply the
-                        // server is closed, so leave p2s running.
-                        if let Err(err) = result {
-                            debug!("server forwarding ended early: {err}");
-                        }
-
-                        // Both the completion signal and p2s EOF are required.
-                        let p2s = async {
-                            p2s.await.map_err(|err| {
-                                Error::io()
-                                    .with_msg("proxy traffic forwarding failed")
-                                    .with_source(err)
-                            })
-                        };
-                        let (finished_result, ()) =
-                            futures::try_join!(verifier.wait_finished(), p2s)?;
-                        finished_msg = finished_result;
-                    }
-                }
-            }
+            finished_msg = finish_proxy(verifier.wait_finished(), p2s, s2p).await?;
 
             prover_reader.first_read()
         };
@@ -856,6 +900,75 @@ mod tests {
         transcript::{Transcript, TranscriptCommitConfig, TranscriptCommitmentKind},
         webpki::RootCertStore,
     };
+
+    #[test]
+    fn wire_limit_cancels_relay_without_prover_completion() {
+        use futures::{future, io::Cursor};
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        // Exercise both directions, including a response that exceeds the
+        // budget after the request direction has already reached EOF.
+        for (server_exceeds, request_eof) in [(false, false), (true, false), (true, true)] {
+            let budget = Arc::new(AtomicUsize::new(2));
+            let mut transcript = Vec::new();
+            let mut forwarded = Vec::new();
+            let mut reader = InspectReader::new(Cursor::new(b"abc"), &mut transcript, Some(budget));
+            let overflowing: ProxyForwardFuture<'_> = Box::pin(async {
+                futures::io::copy(&mut reader, &mut forwarded)
+                    .await
+                    .map(|_| ())
+            });
+            let other: ProxyForwardFuture<'_> = if request_eof {
+                Box::pin(future::ready(Ok(())))
+            } else {
+                Box::pin(future::pending())
+            };
+            let (p2s, s2p) = if server_exceeds {
+                (other, overflowing)
+            } else {
+                (overflowing, other)
+            };
+            let error = finish_proxy(future::pending::<Result<()>>(), p2s, s2p)
+                .now_or_never()
+                .expect("budget exhaustion must not wait for the prover")
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("proxy traffic forwarding failed")
+            );
+            assert!(transcript.is_empty());
+            assert!(forwarded.is_empty());
+        }
+    }
+
+    #[test]
+    fn ordinary_server_disconnect_still_allows_prover_completion() {
+        use futures::{channel::oneshot, future};
+        for request_eof in [false, true] {
+            let (finished_tx, finished_rx) = oneshot::channel();
+            let p2s: ProxyForwardFuture<'_> = if request_eof {
+                Box::pin(future::ready(Ok(())))
+            } else {
+                Box::pin(future::pending())
+            };
+            let s2p: ProxyForwardFuture<'_> = Box::pin(async move {
+                finished_tx.send(()).unwrap();
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+            });
+            let finished = async {
+                finished_rx.await.unwrap();
+                Ok(())
+            };
+            let relay = finish_proxy(finished, p2s, s2p).now_or_never();
+            if request_eof {
+                assert!(relay.unwrap().is_ok());
+            } else {
+                // Server EOF alone must not discard the unfinished request.
+                assert!(relay.is_none());
+            }
+        }
+    }
 
     fn request_with_hashes(alg: HashAlgId, ranges: &[std::ops::Range<usize>]) -> ProveRequest {
         let transcript = Transcript::new(b"request!".to_vec(), b"response".to_vec());

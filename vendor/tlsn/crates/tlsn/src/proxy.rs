@@ -13,7 +13,15 @@ use mpz_memory_core::{
 };
 use mpz_vm_core::Vm;
 use sha2::Sha256;
-use std::{io, pin::Pin, task::Poll};
+use std::{
+    io,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::Poll,
+};
 
 mod prover;
 pub(crate) use prover::ProxyProver;
@@ -193,14 +201,30 @@ pub(crate) struct InspectReader<'a, R> {
     inner: R,
     buf: &'a mut Vec<u8>,
     first_read: Option<u64>,
+    remaining_wire_bytes: Option<Arc<AtomicUsize>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Proxy-TLS wire traffic exceeds the verifier limit")]
+pub(crate) struct WireLimitExceeded;
+
+pub(crate) fn is_wire_limit_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<WireLimitExceeded>())
 }
 
 impl<'a, R> InspectReader<'a, R> {
-    pub(crate) fn new(inner: R, buf: &'a mut Vec<u8>) -> Self {
+    pub(crate) fn new(
+        inner: R,
+        buf: &'a mut Vec<u8>,
+        remaining_wire_bytes: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         Self {
             inner,
             buf,
             first_read: None,
+            remaining_wire_bytes,
         }
     }
 
@@ -217,6 +241,18 @@ impl<R: AsyncRead + Unpin> AsyncRead for InspectReader<'_, R> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let n = ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        if let Some(remaining) = &this.remaining_wire_bytes
+            && remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    value.checked_sub(n)
+                })
+                .is_err()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                WireLimitExceeded,
+            )));
+        }
         if this.first_read.is_none() && n > 0 {
             let now = web_time::UNIX_EPOCH
                 .elapsed()
@@ -226,6 +262,42 @@ impl<R: AsyncRead + Unpin> AsyncRead for InspectReader<'_, R> {
         }
         this.buf.extend_from_slice(&buf[..n]);
         Poll::Ready(Ok(n))
+    }
+}
+
+#[cfg(test)]
+mod inspect_reader_tests {
+    use std::io::Cursor;
+
+    use futures::{AsyncReadExt, executor::block_on, io::AllowStdIo};
+
+    use super::*;
+
+    #[test]
+    fn wire_budget_is_shared_across_directions_before_buffering() {
+        let remaining = Arc::new(AtomicUsize::new(5));
+        let mut sent = Vec::new();
+        let mut received = Vec::new();
+        let mut sent_reader = InspectReader::new(
+            AllowStdIo::new(Cursor::new(b"abc")),
+            &mut sent,
+            Some(remaining.clone()),
+        );
+        let mut received_reader = InspectReader::new(
+            AllowStdIo::new(Cursor::new(b"def")),
+            &mut received,
+            Some(remaining),
+        );
+        block_on(async {
+            sent_reader.read_to_end(&mut Vec::new()).await.unwrap();
+            let error = received_reader
+                .read_to_end(&mut Vec::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        });
+        assert_eq!(sent, b"abc");
+        assert!(received.is_empty());
     }
 }
 
