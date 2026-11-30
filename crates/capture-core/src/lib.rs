@@ -1383,6 +1383,7 @@ pub async fn run_notary_session(
         max_frame_bytes,
         None,
         None,
+        Duration::from_secs(30 * 60),
         None,
     )
     .await
@@ -1528,6 +1529,7 @@ pub async fn run_notary_session_with_limits_after_prelude(
         limits.max_frame_bytes,
         limits.expected_record_digest,
         limits.expected_transcript_bytes,
+        limits.session_timeout,
         usage_recorder,
     )
     .await?;
@@ -1550,6 +1552,7 @@ async fn run_notary_session_with_limits(
     max_frame_bytes: usize,
     expected_record_digest: Option<[u8; 32]>,
     expected_transcript_bytes: Option<usize>,
+    session_timeout: Duration,
     usage_recorder: Option<AuthenticatedBytesRecorder>,
 ) -> SessionRunResult<usize> {
     validate_notary_frame_limit(max_frame_bytes).map_err(NotarySessionFailure::service)?;
@@ -1583,6 +1586,7 @@ async fn run_notary_session_with_limits(
                 max_frame_bytes,
                 expected_record_digest,
                 expected_transcript_bytes,
+                session_timeout,
                 usage_recorder,
             )
             .await
@@ -1732,6 +1736,10 @@ fn application_data_bytes(records: &[tlsn::transcript::Record]) -> Result<usize>
         })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the admission binding, limits, signing key, and usage callback are independent session inputs"
+)]
 async fn run_notarization_session(
     mut socket: TcpStream,
     signing_key: Arc<SigningKey>,
@@ -1739,11 +1747,16 @@ async fn run_notarization_session(
     max_frame_bytes: usize,
     expected_record_digest: Option<[u8; 32]>,
     expected_transcript_bytes: Option<usize>,
+    session_timeout: Duration,
     usage_recorder: Option<AuthenticatedBytesRecorder>,
 ) -> SessionRunResult<usize> {
-    let request_bytes = read_tokio_frame(&mut socket, max_frame_bytes)
-        .await
-        .map_err(NotarySessionFailure::client)?;
+    let request_bytes = tokio::time::timeout(
+        session_timeout.min(Duration::from_secs(15)),
+        read_tokio_frame(&mut socket, max_frame_bytes),
+    )
+    .await
+    .map_err(|_| NotarySessionFailure::client(anyhow!("notarization request timed out")))?
+    .map_err(NotarySessionFailure::client)?;
     let request: NotarizationSessionRequest = bcs::from_bytes(&request_bytes)
         .map_err(|error| NotarySessionFailure::client(error.into()))?;
     let transcript_bytes = validate_notarization_admission_binding(
