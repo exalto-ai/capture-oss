@@ -11,7 +11,17 @@ bytes go (S3, a database, a file) is up to you.
 | Node.js | [`js`](js) | `@undertext/capture`: napi-rs bindings plus a `fetch` for SDK clients |
 | CLI | [`cli`](cli) | `undertext-capture`: a loopback proxy over the Rust SDK, for agents you can't change |
 
-No packages are published yet; build them from this tree (below).
+Python and Node.js packages are published as `0.0.1`. Install them in your project:
+
+```sh
+pip install 'undertext-capture[httpx2]==0.0.1'
+npm install @undertext/capture@0.0.1
+```
+
+Prebuilt packages support Linux x64/ARM64 (glibc 2.28 or later) and Apple
+Silicon macOS 11 or later. Python requires 3.11 or later; Node.js requires 22
+or later. Rust applications use the pinned Git dependency [below](#use).
+For development and source builds, see [Build and test](#build-and-test).
 
 ## Trust boundary
 
@@ -154,8 +164,10 @@ agent you can't change, such as Claude Code or Codex, records through it. It
 serves the same fixed routes as `capture-server` and writes each call's
 artifact to `--dir` once the response ends.
 
+Download the CLI archive for your platform from the [0.0.1 release](https://github.com/exalto-ai/capture-oss/releases/tag/v0.0.1),
+extract it, and put `undertext-capture` on your `PATH`.
+
 ```bash
-cargo install --locked --path cli
 undertext-capture proxy --dir captures
 ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic claude
 ```
@@ -234,5 +246,4 @@ the public source. No crates.io upload is needed for this release.
 
 Before an upload, tag the corresponding public `capture-oss` revision. The
 public mirror rewrites commits, so its commit IDs differ from the development
-repository. Keep the "not published" installation notices until the registry
-uploads have succeeded.
+repository. Release `0.0.1` uses the public `v0.0.1` tag.

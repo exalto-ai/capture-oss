@@ -77,7 +77,7 @@ tree is published here, with its history, once it passes validation there.
 Public pull requests are welcome; an accepted change is applied in the monorepo
 and arrives here through that sync.
 
-No releases are published yet. Build from source as above.
+The [0.0.1 release](https://github.com/exalto-ai/capture-oss/releases/tag/v0.0.1) provides CLI binaries for Linux x64/ARM64 and Apple Silicon macOS. Python and Node.js packages are also available; see the [SDKs](sdk/README.md). The capture server and notary build from source as above.
 
 ## License
 
