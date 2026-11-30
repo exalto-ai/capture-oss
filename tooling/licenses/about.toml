@@ -1,0 +1,254 @@
+# Release notices cover every supported target, including transitive/build deps.
+# These dependencies offer permissive licenses; prefer Apache-2.0 when offered.
+# The clarifications below use the repository README's all-crates declaration
+# and the corresponding Apache license text, with checksums to catch drift.
+# MPZ source: tlsnotary/mpz2@23e2cc08ed11ae86d71f72fb968f1273d70c9e88.
+# futures-plex: tlsnotary/tlsn-utils@3e4c31e9e40f514f0fe534daa3189d00e12c7a17.
+# Vendored TLSNotary source and local patches: vendor/tlsn/VENDORED.md.
+accepted = ["Apache-2.0", "MIT", "BSD-3-Clause", "BSD-2-Clause", "ISC", "Unicode-3.0", "Zlib", "CDLA-Permissive-2.0", "CC0-1.0", "Apache-2.0 WITH LLVM-exception", "OpenSSL"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]
+ignore-dev-dependencies = true
+workarounds = ["ring"]
+
+[clmul.clarify]
+license = "Apache-2.0"
+[[clmul.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[clmul.clarify.files]]
+path = "LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[futures-plex.clarify]
+license = "Apache-2.0"
+[[futures-plex.clarify.files]]
+path = "../README.md"
+checksum = "ab2199606ed52523c27d5ef9f5cc5d03a0af4aa47090f0aac92020cdc1e3e4db"
+[[futures-plex.clarify.files]]
+path = "../LICENSE-APACHE"
+checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+
+[matrix-transpose.clarify]
+license = "Apache-2.0"
+[[matrix-transpose.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[matrix-transpose.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-circuits.clarify]
+license = "Apache-2.0"
+[[mpz-circuits.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-circuits.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-circuits-core.clarify]
+license = "Apache-2.0"
+[[mpz-circuits-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-circuits-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-circuits-data.clarify]
+license = "Apache-2.0"
+[[mpz-circuits-data.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-circuits-data.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-cointoss-core.clarify]
+license = "Apache-2.0"
+[[mpz-cointoss-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-cointoss-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-common.clarify]
+license = "Apache-2.0"
+[[mpz-common.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-common.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-core.clarify]
+license = "Apache-2.0"
+[[mpz-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-fields.clarify]
+license = "Apache-2.0"
+[[mpz-fields.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-fields.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-garble.clarify]
+license = "Apache-2.0"
+[[mpz-garble.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-garble.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-garble-core.clarify]
+license = "Apache-2.0"
+[[mpz-garble-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-garble-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-hash.clarify]
+license = "Apache-2.0"
+[[mpz-hash.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-hash.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-ideal-vm.clarify]
+license = "Apache-2.0"
+[[mpz-ideal-vm.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-ideal-vm.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-memory-core.clarify]
+license = "Apache-2.0"
+[[mpz-memory-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-memory-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-ole.clarify]
+license = "Apache-2.0"
+[[mpz-ole.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-ole.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-ole-core.clarify]
+license = "Apache-2.0"
+[[mpz-ole-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-ole-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-ot.clarify]
+license = "Apache-2.0"
+[[mpz-ot.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-ot.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-ot-core.clarify]
+license = "Apache-2.0"
+[[mpz-ot-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-ot-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-share-conversion.clarify]
+license = "Apache-2.0"
+[[mpz-share-conversion.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-share-conversion.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-share-conversion-core.clarify]
+license = "Apache-2.0"
+[[mpz-share-conversion-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-share-conversion-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-vm-core.clarify]
+license = "Apache-2.0"
+[[mpz-vm-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-vm-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-zk.clarify]
+license = "Apache-2.0"
+[[mpz-zk.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-zk.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[mpz-zk-core.clarify]
+license = "Apache-2.0"
+[[mpz-zk-core.clarify.files]]
+path = "../../README.md"
+checksum = "288cce02f001052b6ca0f4ab4d19a798b1198fcd7df630e4382411949b0a2e3c"
+[[mpz-zk-core.clarify.files]]
+path = "../clmul/LICENSE-APACHE"
+checksum = "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+
+[tlsn-attestation.clarify]
+license = "Apache-2.0"
+[[tlsn-attestation.clarify.files]]
+path = "../../README.md"
+checksum = "b95e34f3c6315d5502d91bc3aa652419028e04216fba666338c0c0e9296ff657"
+[[tlsn-attestation.clarify.files]]
+path = "../../LICENSE-APACHE"
+checksum = "a340ce8188f11cbb24d57f6713a0109b860edbe697c03fd4e153d0cfc3f9563b"
+
+[tlsn-deap.clarify]
+license = "Apache-2.0"
+[[tlsn-deap.clarify.files]]
+path = "../../../README.md"
+checksum = "b95e34f3c6315d5502d91bc3aa652419028e04216fba666338c0c0e9296ff657"
+[[tlsn-deap.clarify.files]]
+path = "../../../LICENSE-APACHE"
+checksum = "a340ce8188f11cbb24d57f6713a0109b860edbe697c03fd4e153d0cfc3f9563b"
+
+[tlsn-formats.clarify]
+license = "Apache-2.0"
+[[tlsn-formats.clarify.files]]
+path = "../../README.md"
+checksum = "b95e34f3c6315d5502d91bc3aa652419028e04216fba666338c0c0e9296ff657"
+[[tlsn-formats.clarify.files]]
+path = "../../LICENSE-APACHE"
+checksum = "a340ce8188f11cbb24d57f6713a0109b860edbe697c03fd4e153d0cfc3f9563b"

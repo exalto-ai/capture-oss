@@ -1,0 +1,16 @@
+[package]
+name = "capture-git-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# An independent application, not a member of Capture's runtime workspace.
+[workspace]
+
+[dependencies]
+undertext-capture = { git = "https://github.com/exalto-ai/capture-oss", rev = "e590589df64a9ca1b76e46d0176f3133e64ef08c" }
+
+# Cargo only applies patches from the consuming application's workspace root.
+# Keep this revision identical to the SDK revision above.
+[patch."https://github.com/tlsnotary/tlsn-utils"]
+spansy = { git = "https://github.com/exalto-ai/capture-oss", rev = "e590589df64a9ca1b76e46d0176f3133e64ef08c" }

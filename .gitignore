@@ -20,3 +20,4 @@
 /sdk/js/*.node
 /sdk/js/binding.js
 /sdk/js/binding.d.ts
+/sdk/python/LICENSES/THIRD-PARTY-NOTICES.txt

@@ -127,6 +127,26 @@ The failures a caller can act on carry a code: `not_capturable`,
 `CaptureError` subclass for each, Node.js sets `error.code`, and Rust returns it
 from `ErrorCode::of`.
 
+Rust applications currently use a pinned Git dependency. Put both entries in
+the **application's workspace-root** `Cargo.toml`; Cargo ignores patches in a
+dependency's manifest. The parser patch prevents stack exhaustion while
+reading transcripts and must use the same public revision as the SDK:
+
+```toml
+[dependencies]
+undertext-capture = { git = "https://github.com/exalto-ai/capture-oss", rev = "e590589df64a9ca1b76e46d0176f3133e64ef08c" }
+
+[patch."https://github.com/tlsnotary/tlsn-utils"]
+spansy = { git = "https://github.com/exalto-ai/capture-oss", rev = "e590589df64a9ca1b76e46d0176f3133e64ef08c" }
+```
+
+The independent [`git-consumer`](rust/examples/git-consumer) application
+checks this configuration without contacting a provider or notary:
+
+```sh
+cargo run --locked --release --manifest-path rust/examples/git-consumer/Cargo.toml
+```
+
 ## Local proxy
 
 `undertext-capture proxy` runs the Rust SDK behind a loopback server, so an
@@ -167,3 +187,52 @@ npm ci && npm run build && npm test
 
 The Python and Node packages are separate Cargo workspaces, so building the
 runtime never needs Python or Node.
+
+## Package preparation
+
+The initial package version is `0.0.1`. The **SDK packages** GitHub Actions
+workflow builds Python wheels, npm tarballs, and CLI archives for Linux
+x64/ARM64 (glibc 2.28 or later) and macOS Apple Silicon. It runs on packaging
+pull requests and manual dispatch, and uploads build artifacts without
+publishing. It builds Python wheels from the source archive and tests
+installed packages outside the checkout. Other platforms require a source
+build. CLI archives include the executable and license notices; extract one
+and put `undertext-capture` on your `PATH`.
+
+For a local Python packaging check, run in `python/`:
+
+```sh
+cargo install cargo-about --version 0.9.2 --locked --features cli --bin cargo-about
+../../tooling/licenses/generate.sh Cargo.toml LICENSES/THIRD-PARTY-NOTICES.txt
+maturin build --sdist --release --locked --out dist
+python -m twine check dist/*
+```
+
+For npm, collect each target's release `.node` file and the generated
+`binding.js`/`binding.d.ts` into one directory, then run in `js/`:
+
+```sh
+../../tooling/licenses/generate.sh Cargo.toml /absolute/path/to/native-artifacts/THIRD-PARTY-NOTICES.txt
+npm run pack:platforms -- /absolute/path/to/native-artifacts /absolute/path/to/tarballs
+```
+
+This requires every configured target, produces a small root package with
+exact-version optional platform dependencies, and never publishes. Publish
+the platform tarballs before the root tarball when the release is ready.
+The source npm manifest is marked private; publish the assembled tarballs.
+
+The notice generator scans the locked dependencies for all supported targets.
+Its checksummed license clarifications live in `tooling/licenses/about.toml`;
+review and update them when dependency licensing changes. The generated
+notices are included in each wheel, npm platform package, and CLI archive.
+
+Registry uploads use `NPM_TOKEN` and `PYPI_API_TOKEN` in the development
+repository's Actions secrets. The first release uses the `exalto-ai` PyPI
+account and the `undertext` npm organization. The Rust SDK remains a Git
+dependency; the CLI is distributed as binaries and can also be built from
+the public source. No crates.io upload is needed for this release.
+
+Before an upload, tag the corresponding public `capture-oss` revision. The
+public mirror rewrites commits, so its commit IDs differ from the development
+repository. Keep the "not published" installation notices until the registry
+uploads have succeeded.

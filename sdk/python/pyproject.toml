@@ -6,9 +6,16 @@ build-backend = "maturin"
 name = "undertext-capture"
 version = "0.0.1"
 description = "Seal model-provider calls with an Undertext Capture notary and get the evidence back as bytes"
+readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE-MIT", "LICENSES/*"]
 requires-python = ">=3.11"
 dependencies = []
+
+[project.urls]
+Homepage = "https://capture.undertext.sh"
+Repository = "https://github.com/exalto-ai/capture-oss"
+Issues = "https://github.com/exalto-ai/capture-oss/issues"
 
 [project.optional-dependencies]
 httpx2 = ["httpx2>=2.7", "anyio>=4.10"]
@@ -17,3 +24,5 @@ httpx2 = ["httpx2>=2.7", "anyio>=4.10"]
 python-source = "python"
 module-name = "undertext_capture._native"
 features = ["pyo3/extension-module"]
+strip = true
+include = [{ path = "tests/**/*", format = "sdist" }]
