@@ -111,6 +111,14 @@ credential value. The client chooses Witnessed; every notary serves it except
 while draining with `--notarization-only`. A Witnessed receipt must never be
 presented as Notarized.
 
+For Witnessed and Notarized requests, the capture service reads the complete
+request body within 30 seconds (HTTP 408 on timeout). Each host shares a
+256 MiB request-buffer reservation budget across organizations, charging twice
+the collected length rounded up to a MiB before copying each chunk. Capacity
+exhaustion returns HTTP 503 with `Retry-After: 1`; reservations follow buffered
+bytes until their last reference is dropped. This limits request buffers,
+not the process's total memory or per-organization capacity.
+
 ## Capture-off request flow
 
 The capture service owns one durable capture mode: `off`, `witnessed`, or
