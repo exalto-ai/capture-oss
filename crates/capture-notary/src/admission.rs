@@ -34,6 +34,10 @@ impl std::fmt::Debug for AdmissionRequest<'_> {
 /// an injected policy can tighten a limit but can never relax it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionConstraints {
+    /// Exact public upstream hosts authorized by a trusted policy. `None`
+    /// uses the operator's local allowlist. `Some` replaces that list for this
+    /// session and requires checked public IPs; an empty list denies all.
+    pub public_provider_hosts: Option<Vec<String>>,
     pub expected_record_digest: Option<[u8; 32]>,
     pub expected_transcript_bytes: Option<usize>,
     pub session_timeout: Option<Duration>,

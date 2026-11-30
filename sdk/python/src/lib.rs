@@ -44,7 +44,7 @@ create_exception!(
     _native,
     Unauthorized,
     CaptureError,
-    "Undertext refused the API key: unknown, revoked, or without the scope the call needs. Nothing was sent to the provider."
+    "The API key is unknown, revoked, or missing a scope, or organization policy disables the provider domain. Nothing was sent to the provider."
 );
 create_exception!(
     _native,
@@ -224,6 +224,12 @@ impl Client {
     #[new]
     fn new(notary: &Notary) -> Self {
         Self(capture::Client::new(notary.0.clone()))
+    }
+
+    /// Fetch the organization's current allowed hosts. Self-hosted notaries return None.
+    fn allowed_provider_hosts(&self, py: Python<'_>) -> PyResult<Option<Vec<String>>> {
+        py.detach(|| runtime().block_on(self.0.allowed_provider_hosts()))
+            .map_err(error)
     }
 
     /// Sends a request in a Witnessed session. The notary receives the

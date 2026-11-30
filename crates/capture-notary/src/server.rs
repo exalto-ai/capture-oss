@@ -666,6 +666,16 @@ pub async fn exercise_admission_policy_contract(
     contract
 }
 
+fn session_provider_hosts(
+    local: Arc<Vec<String>>,
+    policy: &AdmissionConstraints,
+) -> Arc<Vec<String>> {
+    policy
+        .public_provider_hosts
+        .as_ref()
+        .map_or(local, |hosts| Arc::new(hosts.clone()))
+}
+
 struct ConnectionTask {
     stream: tokio::net::TcpStream,
     connection_permit: OwnedSemaphorePermit,
@@ -783,6 +793,8 @@ async fn handle_connection(task: ConnectionTask) {
             return;
         }
     };
+    // Trusted policy hosts are constrained to public network destinations.
+    let allowed_hosts = session_provider_hosts(allowed_hosts, &grant.constraints);
     let lifecycle = grant.lifecycle;
     if *shutdown.borrow() {
         if let Some(lifecycle) = &lifecycle
@@ -940,6 +952,7 @@ fn effective_session_limits(
         None => local.session_timeout,
     };
     let limits = NotarySessionLimits {
+        public_upstream_only: policy.public_provider_hosts.is_some(),
         expected_record_digest: policy.expected_record_digest,
         expected_transcript_bytes: policy.expected_transcript_bytes,
         session_timeout,
@@ -1298,6 +1311,33 @@ mod tests {
         assert!(read_signing_key(&link).is_err());
     }
 
+    #[test]
+    fn policy_hosts_replace_local_hosts_only_with_public_connection_checks() {
+        let local = Arc::new(vec!["api.openai.com".to_owned()]);
+        assert_eq!(
+            session_provider_hosts(local.clone(), &AdmissionConstraints::default()),
+            local
+        );
+        for hosts in [vec![], vec!["gateway.example".to_owned()]] {
+            let policy = AdmissionConstraints {
+                public_provider_hosts: Some(hosts.clone()),
+                ..AdmissionConstraints::default()
+            };
+            assert_eq!(*session_provider_hosts(local.clone(), &policy), hosts);
+            let limits = effective_session_limits(
+                LocalSessionLimits {
+                    session_timeout: Duration::from_secs(30),
+                    max_total_private_chunk_bytes: 1024,
+                    max_witness_bytes: 1024,
+                    max_frame_bytes: 1024,
+                },
+                policy,
+            )
+            .unwrap();
+            assert!(limits.public_upstream_only);
+        }
+    }
+
     #[tokio::test]
     async fn injected_shutdown_cancels_pending_connection_tasks() {
         let (_directory, mut config) = test_server_config();
@@ -1533,6 +1573,7 @@ mod tests {
                 max_frame_bytes: 32 << 20,
             },
             AdmissionConstraints {
+                public_provider_hosts: None,
                 expected_record_digest: Some([0xab; 32]),
                 expected_transcript_bytes: Some(1024),
                 session_timeout: Some(Duration::from_secs(60)),

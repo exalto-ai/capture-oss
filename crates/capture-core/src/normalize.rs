@@ -51,9 +51,18 @@ pub fn verified_inference_from_capture(
             parse_openai_compatible(manifest, request_line, request, &response_body)
         }
         "anthropic" => parse_anthropic(manifest, request, &response_body),
-        #[cfg(any(test, feature = "test-utils"))]
-        "test-server.io" => {
-            parse_openai_compatible(manifest, request_line, request, &response_body)
+        provider if provider == manifest.provider.host => {
+            // API compatibility selects a parser, never a provider identity.
+            // The authenticated path may include a gateway's base prefix.
+            let path = request_line.split_whitespace().nth(1).unwrap_or("");
+            let path = path.split('?').next().unwrap_or("");
+            if path.ends_with("/messages") {
+                parse_anthropic(manifest, request, &response_body)
+            } else {
+                // For gateways, use the body shape so a base prefix containing
+                // `/responses` cannot misclassify a Chat Completions request.
+                parse_openai_compatible(manifest, "", request, &response_body)
+            }
         }
         provider => bail!("unsupported captured provider {provider}"),
     }
@@ -895,6 +904,45 @@ mod tests {
             .expect("SSE capture");
         assert_eq!(first.output_messages, second.output_messages);
         assert_eq!(first.finish_reasons, second.finish_reasons);
+    }
+
+    #[test]
+    fn gateways_normalize_json_and_streaming_without_claiming_upstream_identity() {
+        let mut gateway = manifest("openai");
+        gateway.provider.name = "gateway.example".to_owned();
+        gateway.provider.host = "gateway.example".to_owned();
+        for (name, path) in [
+            ("openai-chat", "/responses-gateway/team/v1/chat/completions"),
+            ("openai-responses", "/team/v1/responses"),
+            (
+                "anthropic-messages",
+                "/team/anthropic/v1/messages?beta=true",
+            ),
+        ] {
+            let fixture = fixture(name);
+            let request = format!("POST {path} HTTP/1.1\r\n\r\n{}", fixture["request"]);
+            let json = verified_inference_from_capture(
+                &gateway,
+                &request,
+                &response(&fixture["response"].to_string()),
+            )
+            .unwrap();
+            let sse = verified_inference_from_capture(
+                &gateway,
+                &request,
+                &response(fixture["sse"].as_str().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(json.provider, "gateway.example");
+            assert_eq!(json.server_address, "gateway.example");
+            assert_eq!(json.input_messages, sse.input_messages);
+            assert_eq!(json.output_messages, sse.output_messages);
+            assert_eq!(json.request_model, sse.request_model);
+            render_public_trace(&[json]).unwrap();
+        }
+        // A protocol-compatible exchange cannot label its gateway as OpenAI.
+        gateway.provider.name = "unrelated-provider".to_owned();
+        assert!(verified_inference_from_capture(&gateway, &http("{}"), &response("{}")).is_err());
     }
 
     #[test]

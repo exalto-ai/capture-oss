@@ -1,13 +1,13 @@
-//! The fixed model-provider hosts a notary session may reach, and the
-//! headers that never cross a proxy. Every capture host takes them from
-//! here, so the allowlist is written once.
+//! Built-in provider defaults and headers that never cross a proxy.
+//! Hosted organizations may narrow these defaults or allow custom DNS hosts;
+//! admission and the notary enforce their effective hostname policy.
 
 use std::collections::HashSet;
 
 use http::{HeaderMap, HeaderName};
 
-/// A provider host a capture may name. A request can never choose an
-/// arbitrary upstream: the notary connects only to these.
+/// A built-in provider host and its supported request paths. Custom hosts
+/// are authorized separately by the notary's admission or operator policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderHost {
     /// The provider name evidence records.
@@ -68,6 +68,25 @@ pub const PROVIDER_HOSTS: [ProviderHost; 6] = [
         paths: Some(GEMINI_PATHS),
     },
 ];
+
+/// Exact ASCII DNS hostnames only: no URLs, wildcards, ports, or IP literals.
+pub fn valid_provider_hostname(host: &str) -> bool {
+    host.contains('.')
+        && host.len() <= 253
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| label.bytes().any(|b| b.is_ascii_alphabetic()))
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
 
 /// The provider host named `host`, ignoring ASCII case.
 pub fn provider_host(host: &str) -> Option<&'static ProviderHost> {

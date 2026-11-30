@@ -10,7 +10,7 @@ export * from './binding';
  *
  * - `not_capturable`: not a `POST` to a supported provider path, or too large to attest.
  * - `allowance_exhausted`: the organization's allowance or plan doesn't cover the session.
- * - `unauthorized`: Undertext refused the API key: unknown, revoked, or without the scope needed.
+ * - `unauthorized`: The API key is unknown, revoked, or missing a scope, or organization policy disables the provider domain.
  * - `unavailable`: Undertext's API or the notary couldn't be reached; trying again later may work.
  */
 export type CaptureErrorCode = 'not_capturable' | 'allowance_exhausted' | 'unauthorized' | 'unavailable';

@@ -39,11 +39,17 @@ class NativeTest(unittest.TestCase):
         with self.assertRaises(CaptureError):
             Notary("tls://notary.example:443", "not-a-key")
 
-    def test_only_post_to_a_fixed_provider_is_sent(self):
+    def test_self_hosted_policy_is_authoritative_without_local_opt_in(self):
+        client = Client(Notary("tcp://127.0.0.1:1", NOTARY_KEY))
+        self.assertIsNone(client.allowed_provider_hosts())
+        with self.assertRaises(Unavailable):
+            client.witness("POST", "https://gateway.example/prefix/v1/messages", [], b"{}")
+
+    def test_only_post_to_a_valid_https_provider_url_is_sent(self):
         client = Client(Notary("tls://notary.example:443", NOTARY_KEY))
         for method, url in [
             ("GET", "https://api.openai.com/v1/models"),
-            ("POST", "https://example.com/v1/responses"),
+            ("POST", "https://127.0.0.1/v1/responses"),
         ]:
             with self.assertRaises(NotCapturable):
                 client.witness(method, url, [], b"{}")

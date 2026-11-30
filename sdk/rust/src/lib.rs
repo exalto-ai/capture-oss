@@ -235,7 +235,8 @@ impl fmt::Debug for Notary {
 /// be captured: `api.openai.com`, `chatgpt.com` (Codex's responses paths
 /// only), `api.anthropic.com`, `api.deepseek.com`, `openrouter.ai` or
 /// `generativelanguage.googleapis.com` (Gemini's OpenAI-compatible chat
-/// endpoint only).
+/// endpoint only). Other HTTPS hosts follow the organization policy when using
+/// Undertext, or the chosen notary operator's allowlist when self-hosting.
 #[derive(Clone)]
 pub struct Request {
     pub method: Method,
@@ -364,6 +365,33 @@ impl Client {
         }
     }
 
+    /// Fetch the current organization allowlist with the Undertext API key.
+    /// Without a key this returns public defaults. A self-hosted notary has no
+    /// discovery endpoint, so returns `None`; its operator's policy is authoritative.
+    pub async fn allowed_provider_hosts(&self) -> Result<Option<Vec<String>>> {
+        match &self.notary.source {
+            Source::Undertext(undertext) => {
+                undertext.admission.allowed_provider_hosts().await.map(Some)
+            }
+            Source::Own(_) => Ok(None),
+        }
+    }
+
+    async fn provider_request(&self, request: Request) -> Result<ProviderRequest> {
+        let request =
+            ProviderRequest::new(request.method, &request.url, &request.headers, request.body)
+                .context(ErrorCode::NotCapturable)?;
+        if let Some(allowed) = self.allowed_provider_hosts().await?
+            && !allowed.iter().any(|host| host == &request.host)
+        {
+            return Err(
+                anyhow!("provider hostname is disabled by the organization's policy")
+                    .context(ErrorCode::Unauthorized),
+            );
+        }
+        Ok(request)
+    }
+
     pub fn notary(&self) -> &Notary {
         &self.notary
     }
@@ -371,18 +399,16 @@ impl Client {
     /// Sends `request` in a Witnessed session. The notary receives the
     /// request, credential included, and the artifact is a Sealed `.llmtrace`.
     pub async fn witness(&self, request: Request) -> Result<Response> {
-        let request =
-            ProviderRequest::new(request.method, &request.url, &request.headers, request.body)
-                .context(ErrorCode::NotCapturable)?;
+        let request = self.provider_request(request).await?;
         let endpoint = self.notary.registry().capture_endpoint;
         let ticket = self.notary.admit(AdmissionRequest::Witness).await?;
         let (trace_id, _) = new_trace_id()?;
-        let provider = request.provider;
+        let host = request.host.clone();
         let upstream = witness_streaming_request(
             &endpoint,
-            provider.host,
+            &host,
             WitnessConfig {
-                provider_name: provider.name.to_owned(),
+                provider_name: request.provider_name.clone(),
             },
             request.into_http()?,
             ticket.as_ref().map(|ticket| ticket.value.as_str()),
@@ -426,9 +452,7 @@ impl Client {
     /// encrypted under `key`. No proof runs here: seal it later with
     /// [`notarize`](Self::notarize).
     pub async fn capture(&self, request: Request, key: &CaptureKey) -> Result<Response> {
-        let request =
-            ProviderRequest::new(request.method, &request.url, &request.headers, request.body)
-                .context(ErrorCode::NotCapturable)?;
+        let request = self.provider_request(request).await?;
         let request_bytes = request
             .header_bytes()?
             .checked_add(request.body.len())
@@ -450,10 +474,10 @@ impl Client {
             .context(ErrorCode::NotCapturable));
         }
         let (trace_id, created_at_unix_ms) = new_trace_id()?;
-        let provider = request.provider;
+        let host = request.host.clone();
         let config = CaptureConfig {
             trace_id: trace_id.clone(),
-            provider_name: provider.name.to_owned(),
+            provider_name: request.provider_name.clone(),
             created_at_unix_ms,
             request_body_bytes: request.body.len(),
             max_attestable_http_bytes,
@@ -461,7 +485,7 @@ impl Client {
         };
         let upstream = capture_streaming_request(
             &endpoint,
-            provider.host,
+            &host,
             config,
             request.into_http()?,
             ticket.as_ref().map(|ticket| ticket.value.as_str()),
@@ -731,6 +755,17 @@ mod tests {
     /// An HTTP/1.1 server on loopback that answers each request with
     /// `respond(request line)`: a status and a JSON body.
     async fn api_server(respond: impl Fn(&str) -> (u16, Vec<u8>) + Send + 'static) -> String {
+        let hosts = capture_core::providers::PROVIDER_HOSTS
+            .iter()
+            .map(|p| p.host.to_owned())
+            .collect();
+        api_server_with_policy(respond, Arc::new(Mutex::new(hosts))).await
+    }
+
+    async fn api_server_with_policy(
+        respond: impl Fn(&str) -> (u16, Vec<u8>) + Send + 'static,
+        hosts: Arc<Mutex<Vec<String>>>,
+    ) -> String {
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -756,7 +791,18 @@ mod tests {
                 }
                 let mut body = vec![0; content_length];
                 stream.read_exact(&mut body).await.unwrap();
-                let (status, body) = respond(request_line.trim_end());
+                let (status, body) = if request_line.starts_with("GET /api/notary/provider-hosts ")
+                {
+                    (
+                        200,
+                        serde_json::to_vec(
+                            &serde_json::json!({"allowed_hosts": *hosts.lock().unwrap()}),
+                        )
+                        .unwrap(),
+                    )
+                } else {
+                    respond(request_line.trim_end())
+                };
                 let head = format!(
                     "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
@@ -891,6 +937,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosted_policy_is_discoverable_and_refreshed_without_local_opt_in() {
+        let (_, record) = notary_record(1);
+        let registry = registry_document(&[&record]);
+        let hosts = Arc::new(Mutex::new(vec!["gateway.example".to_owned()]));
+        let origin = api_server_with_policy(
+            move |request| {
+                assert!(request.starts_with("GET /api/registry "));
+                (200, registry.clone())
+            },
+            hosts.clone(),
+        )
+        .await;
+        let client = Client::new(
+            Notary::undertext_at(&origin, Some("organization-key"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            client.allowed_provider_hosts().await.unwrap(),
+            Some(vec!["gateway.example".to_owned()])
+        );
+        assert_eq!(
+            client
+                .provider_request(Request::post(
+                    "https://gateway.example/team/v1/messages",
+                    HeaderMap::new(),
+                    "{}"
+                ))
+                .await
+                .unwrap()
+                .host,
+            "gateway.example"
+        );
+        let error = client
+            .provider_request(provider_request())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(ErrorCode::of(&error), Some(ErrorCode::Unauthorized));
+        hosts.lock().unwrap().clear();
+        let error = client
+            .provider_request(Request::post(
+                "https://gateway.example/team/v1/messages",
+                HeaderMap::new(),
+                "{}",
+            ))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(ErrorCode::of(&error), Some(ErrorCode::Unauthorized));
+        assert_eq!(client.allowed_provider_hosts().await.unwrap(), Some(vec![]));
+    }
+
+    #[tokio::test]
     async fn a_request_that_can_never_be_captured_is_not_capturable() {
         let client = Client::new(Notary::new("tcp://127.0.0.1:1", TEST_NOTARY_KEY).unwrap());
         for request in [
@@ -898,7 +998,7 @@ mod tests {
                 method: Method::GET,
                 ..provider_request()
             },
-            Request::post("https://example.com/v1/responses", HeaderMap::new(), "{}"),
+            Request::post("https://127.0.0.1/v1/responses", HeaderMap::new(), "{}"),
         ] {
             let error = witness_error(&client, request).await;
             assert_eq!(ErrorCode::of(&error), Some(ErrorCode::NotCapturable));

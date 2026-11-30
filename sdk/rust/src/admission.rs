@@ -76,7 +76,43 @@ impl UndertextAdmission {
             .api_origin
             .join("/api/notary/admissions")
             .context("building the admission URL")?;
-        let mut call = self.http.post(url).json(&request);
+        let body = self.send(self.http.post(url).json(&request)).await?;
+        let ticket: TicketResponse =
+            serde_json::from_slice(&body).context("decoding Undertext's admission ticket")?;
+        if ticket.ticket.is_empty()
+            || ticket.ticket.len() > capture_core::MAX_NOTARY_ADMISSION_VALUE_BYTES
+            || ticket.limits.max_attestable_http_bytes == 0
+            || ticket.limits.max_frame_bytes == 0
+        {
+            bail!("Undertext returned an invalid admission ticket");
+        }
+        Ok(Ticket {
+            value: Zeroizing::new(ticket.ticket),
+            max_attestable_http_bytes: ticket.limits.max_attestable_http_bytes,
+            max_frame_bytes: ticket.limits.max_frame_bytes,
+        })
+    }
+    pub(crate) async fn allowed_provider_hosts(&self) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Hosts {
+            allowed_hosts: Vec<String>,
+        }
+        let url = self.api_origin.join("/api/notary/provider-hosts")?;
+        let body = self.send(self.http.get(url)).await?;
+        let hosts: Hosts =
+            serde_json::from_slice(&body).context("decoding provider host policy")?;
+        if hosts.allowed_hosts.len() > 32
+            || hosts
+                .allowed_hosts
+                .iter()
+                .any(|host| !capture_core::providers::valid_provider_hostname(host))
+        {
+            bail!("Undertext returned an invalid provider host policy");
+        }
+        Ok(hosts.allowed_hosts)
+    }
+
+    async fn send(&self, mut call: reqwest::RequestBuilder) -> Result<Vec<u8>> {
         if let Some(api_key) = &self.api_key {
             call = call.bearer_auth(api_key.as_str());
         }
@@ -120,19 +156,6 @@ impl UndertextAdmission {
                 _ => refusal,
             });
         }
-        let ticket: TicketResponse =
-            serde_json::from_slice(&body).context("decoding Undertext's admission ticket")?;
-        if ticket.ticket.is_empty()
-            || ticket.ticket.len() > capture_core::MAX_NOTARY_ADMISSION_VALUE_BYTES
-            || ticket.limits.max_attestable_http_bytes == 0
-            || ticket.limits.max_frame_bytes == 0
-        {
-            bail!("Undertext returned an invalid admission ticket");
-        }
-        Ok(Ticket {
-            value: Zeroizing::new(ticket.ticket),
-            max_attestable_http_bytes: ticket.limits.max_attestable_http_bytes,
-            max_frame_bytes: ticket.limits.max_frame_bytes,
-        })
+        Ok(body)
     }
 }

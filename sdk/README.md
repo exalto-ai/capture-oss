@@ -34,11 +34,29 @@ provider credential. Choose a mode per call:
   memory.
 
 `verify` checks a `.llmtrace` offline against the notary's key, without
-contacting the provider or the notary. Only `POST` requests to
+contacting the provider or the notary. By default, only `POST` requests to
 `api.openai.com`, `chatgpt.com`, `api.anthropic.com`, `api.deepseek.com`,
 `openrouter.ai` and `generativelanguage.googleapis.com` (Gemini's
 OpenAI-compatible chat endpoint) can be captured, and only a successful (2xx)
 response can be sealed.
+
+Organization owners manage exact domains in **Settings → Allowed endpoints**.
+Default domains can be disabled, including all of them. Paid organizations can
+add custom HTTPS gateways on port 443; buying sealing credits alone does not
+qualify. The SDK fetches the organization policy automatically before each new
+hosted capture, and the notary independently enforces the current policy at
+admission. Inspect it with `client.allowed_provider_hosts()` in Python,
+`await client.allowedProviderHosts()` in Node.js, or
+`client.allowed_provider_hosts().await?` in Rust. Self-hosted notaries return no
+discovery list (`None`/`null`); their operator's allowlist is authoritative.
+
+Set your provider client's base URL to the gateway, including any path prefix.
+No SDK host opt-in is needed. Hosted endpoints must resolve only to public IPs
+and present a publicly trusted certificate. Evidence identifies the gateway's
+authenticated hostname, not its claimed upstream provider or model. Custom hosts
+receive no provider-specific public-package credential-check exemptions.
+Capture-server routes remain fixed, but the organization policy also restricts
+their new Witnessed and Notarized sessions. Existing captures remain sealable.
 
 ## Notaries
 
