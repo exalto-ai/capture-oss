@@ -1,0 +1,22 @@
+{
+  "request": {
+    "model": "gemini-2.5-flash",
+    "messages": [
+      {"role": "system", "content": "Answer briefly."},
+      {"role": "user", "content": "What is the weather in Lisbon?"}
+    ],
+    "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+  },
+  "response": {
+    "id": "gemini-fixture-1",
+    "object": "chat.completion",
+    "model": "gemini-2.5-flash",
+    "choices": [{
+      "index": 0,
+      "message": {"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "function-call-1", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Lisbon\"}"}}]},
+      "finish_reason": "tool_calls"
+    }],
+    "usage": {"prompt_tokens": 24, "completion_tokens": 9, "total_tokens": 33}
+  },
+  "sse": "data: {\"id\":\"gemini-fixture-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gemini-2.5-flash\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Checking.\"}}]}\n\ndata: {\"id\":\"gemini-fixture-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gemini-2.5-flash\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"function-call-1\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Lisbon\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":24,\"completion_tokens\":9,\"total_tokens\":33}}\n\ndata: [DONE]\n"
+}

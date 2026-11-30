@@ -37,7 +37,7 @@ receives a hosted credential or a decrypted source capture.
 
 ## Fixed provider boundary
 
-The daemon is not a generic forward proxy. Its five built-in local routes select
+The daemon is not a generic forward proxy. Its six built-in local routes select
 fixed upstream hosts:
 
 | Local route | Upstream host | Provider identity |
@@ -47,9 +47,10 @@ fixed upstream hosts:
 | `/anthropic` | `api.anthropic.com` | Anthropic |
 | `/deepseek` | `api.deepseek.com` | DeepSeek |
 | `/openrouter` | `openrouter.ai` | OpenRouter |
+| `/gemini` | `generativelanguage.googleapis.com` | Gemini (`gcp.gemini`), through its OpenAI-compatible chat endpoint only |
 
 Configuration can disable a route or change its local prefix. It cannot direct
-that adapter to an arbitrary upstream. The SDK selects the same five hosts from
+that adapter to an arbitrary upstream. The SDK selects the same six hosts from
 the request URL and refuses any other host, scheme, port, or a method other
 than `POST`; it then follows the flows below in the caller's process and hands
 the resulting artifact back instead of storing it. The remote notary separately enforces

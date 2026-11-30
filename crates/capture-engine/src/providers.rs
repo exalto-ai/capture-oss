@@ -17,6 +17,8 @@ pub struct ProvidersConfig {
     pub deepseek: ProviderConfig,
     #[serde(default = "ProviderConfig::openrouter")]
     pub openrouter: ProviderConfig,
+    #[serde(default = "ProviderConfig::gemini")]
+    pub gemini: ProviderConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -35,6 +37,7 @@ impl Default for ProvidersConfig {
             anthropic: ProviderConfig::anthropic(),
             deepseek: ProviderConfig::deepseek(),
             openrouter: ProviderConfig::openrouter(),
+            gemini: ProviderConfig::gemini(),
         }
     }
 }
@@ -74,6 +77,13 @@ impl ProviderConfig {
             route_prefix: "/openrouter".to_owned(),
         }
     }
+
+    fn gemini() -> Self {
+        Self {
+            enabled: true,
+            route_prefix: "/gemini".to_owned(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -87,15 +97,17 @@ pub enum Provider {
     Anthropic,
     Deepseek,
     Openrouter,
+    Gemini,
 }
 
 impl Provider {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Openai,
         Self::OpenaiCodex,
         Self::Anthropic,
         Self::Deepseek,
         Self::Openrouter,
+        Self::Gemini,
     ];
 
     /// The adapter's entry in the shared provider allowlist.
@@ -106,6 +118,7 @@ impl Provider {
             Self::Anthropic => 2,
             Self::Deepseek => 3,
             Self::Openrouter => 4,
+            Self::Gemini => 5,
         }]
     }
 
@@ -124,6 +137,7 @@ impl Provider {
             Self::Anthropic => &providers.anthropic,
             Self::Deepseek => &providers.deepseek,
             Self::Openrouter => &providers.openrouter,
+            Self::Gemini => &providers.gemini,
         }
     }
 
@@ -209,6 +223,17 @@ mod tests {
         let (provider, upstream_uri) = provider_route(&uri, &providers).unwrap();
         assert_eq!(provider, Provider::Deepseek);
         assert_eq!(upstream_uri, "/chat/completions");
+
+        let uri = "/gemini/v1beta/openai/chat/completions".parse().unwrap();
+        let (provider, upstream_uri) = provider_route(&uri, &providers).unwrap();
+        assert_eq!(provider, Provider::Gemini);
+        assert_eq!(Provider::Gemini.host(), "generativelanguage.googleapis.com");
+        assert_eq!(Provider::Gemini.name(), "gcp.gemini");
+        assert_eq!(upstream_uri, "/v1beta/openai/chat/completions");
+        let native = "/gemini/v1beta/models/gemini-2.5-flash:generateContent"
+            .parse()
+            .unwrap();
+        assert!(provider_route(&native, &providers).is_none());
 
         let uri = "/anthropic/v1/messages?beta=true".parse().unwrap();
         let (provider, upstream_uri) = provider_route(&uri, &providers).unwrap();

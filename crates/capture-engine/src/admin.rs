@@ -226,6 +226,14 @@ impl ProvidersResponse {
                 &config.providers.openrouter,
                 "/api/v1",
             ),
+            (
+                "gemini",
+                "Gemini",
+                "generativelanguage.googleapis.com",
+                "OpenAI-compatible Chat Completions",
+                &config.providers.gemini,
+                "/v1beta/openai",
+            ),
         ];
         Self {
             providers: definitions
@@ -292,7 +300,7 @@ mod tests {
             })
             .collect::<std::collections::HashMap<_, _>>();
 
-        assert_eq!(catalog.len(), 5);
+        assert_eq!(catalog.len(), 6);
         for (id, route_prefix, proxy_base_url) in [
             ("openai", "/openai", "http://127.0.0.1:8787/openai/v1"),
             ("openai_codex", "/codex", "http://127.0.0.1:8787/codex"),
@@ -302,6 +310,11 @@ mod tests {
                 "openrouter",
                 "/openrouter",
                 "http://127.0.0.1:8787/openrouter/api/v1",
+            ),
+            (
+                "gemini",
+                "/gemini",
+                "http://127.0.0.1:8787/gemini/v1beta/openai",
             ),
         ] {
             assert_eq!(

@@ -47,7 +47,7 @@ pub fn verified_inference_from_capture(
     let request: Value =
         serde_json::from_str(&request_body).context("parsing provider request JSON")?;
     match manifest.provider.name.as_str() {
-        "openai" | "deepseek" | "openrouter" => {
+        "openai" | "deepseek" | "openrouter" | "gcp.gemini" => {
             parse_openai_compatible(manifest, request_line, request, &response_body)
         }
         "anthropic" => parse_anthropic(manifest, request, &response_body),
@@ -827,6 +827,7 @@ mod tests {
                 name: provider.to_owned(),
                 host: match provider {
                     "openrouter" => "openrouter.ai".to_owned(),
+                    "gcp.gemini" => "generativelanguage.googleapis.com".to_owned(),
                     _ => format!("api.{provider}.com"),
                 },
             },
@@ -872,6 +873,7 @@ mod tests {
             "openrouter-chat" => {
                 include_str!("../tests/fixtures/normalize/openrouter-chat.json")
             }
+            "gemini-chat" => include_str!("../tests/fixtures/normalize/gemini-chat.json"),
             _ => panic!("unknown fixture {name}"),
         };
         serde_json::from_str(source).expect("fixture JSON")
@@ -1065,6 +1067,7 @@ mod tests {
             ("anthropic-messages", "anthropic"),
             ("deepseek-chat", "deepseek"),
             ("openrouter-chat", "openrouter"),
+            ("gemini-chat", "gcp.gemini"),
         ] {
             let fixture = fixture(name);
             let request = http(&serde_json::to_string(&fixture["request"]).expect("request"));
@@ -1112,6 +1115,29 @@ mod tests {
                 "{name} finish reason"
             );
         }
+    }
+
+    #[test]
+    fn gemini_chat_records_its_provider_model_and_tool_call() {
+        let fixture = fixture("gemini-chat");
+        let request = format!(
+            "POST /v1beta/openai/chat/completions HTTP/1.1\r\n\r\n{}",
+            serde_json::to_string(&fixture["request"]).expect("request")
+        );
+        let response = response(&serde_json::to_string(&fixture["response"]).expect("response"));
+        let inference =
+            verified_inference_from_capture(&manifest("gcp.gemini"), &request, &response)
+                .expect("Gemini capture");
+        assert_eq!(inference.provider, "gcp.gemini");
+        assert_eq!(
+            inference.server_address,
+            "generativelanguage.googleapis.com"
+        );
+        assert_eq!(inference.operation, "chat");
+        assert_eq!(inference.request_model, "gemini-2.5-flash");
+        assert_eq!(inference.input_tokens, Some(24));
+        let output = serde_json::to_string(&inference.output_messages).expect("output");
+        assert!(output.contains("function-call-1") && output.contains("weather"));
     }
 
     #[test]
