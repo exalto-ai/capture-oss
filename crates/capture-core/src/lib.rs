@@ -1486,7 +1486,7 @@ fn classify_tlsn_session_failure(error: tlsn::Error) -> NotarySessionFailure {
     }
 }
 
-/// Classifies a failure while the notary verifies a deferred proof. A client
+/// Classifies a TLSNotary session-driver or deferred-proof failure. A client
 /// that closes the connection mid-proof is a client failure.
 fn classify_verification_failure(error: anyhow::Error) -> NotarySessionFailure {
     if notary_connection_error(&error).is_some() {
@@ -1600,7 +1600,7 @@ async fn run_capture_session(
 ) -> SessionRunResult<usize> {
     let session = Session::new(socket.compat());
     let (driver, mut handle) = session.split();
-    let driver_task = tokio::spawn(driver);
+    let driver_task = SessionDriverTask::new(tokio::spawn(driver));
     let root_store = configured_protocol_root_store().map_err(NotarySessionFailure::service)?;
     let verifier_config = VerifierConfig::builder()
         .root_store(root_store)
@@ -1688,10 +1688,10 @@ async fn run_capture_session(
         .map_err(classify_tlsn_session_failure)?;
 
     handle.close();
-    let driver_result = driver_task
+    let mut socket = notary_link::SessionDriverState::Running(driver_task)
+        .into_io()
         .await
-        .map_err(|error| NotarySessionFailure::service(error.into()))?;
-    let mut socket = driver_result.map_err(classify_tlsn_session_failure)?;
+        .map_err(classify_verification_failure)?;
     let request_bytes = read_frame(&mut socket, max_frame_bytes)
         .await
         .map_err(NotarySessionFailure::client)?;
