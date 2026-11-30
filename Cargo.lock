@@ -6142,6 +6142,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "undertext-capture-cli"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "futures-util",
+ "hex",
+ "http",
+ "tempfile",
+ "tokio",
+ "undertext-capture",
+]
+
+[[package]]
 name = "unicase"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -5,6 +5,7 @@ members = [
     "crates/capture-server",
     "crates/capture-notary",
     "sdk/rust",
+    "sdk/cli",
 ]
 exclude = ["vendor/tlsn", "vendor/tlsn-utils", "sdk/python", "sdk/js"]
 resolver = "2"
