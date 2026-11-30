@@ -77,12 +77,46 @@ function abortable(promise, signal, onLate) {
   });
 }
 
+// Track complete SSE events, retaining at most a short prefix of each line.
+function sseCompletion(headers) {
+  const enabled = headers.some(([name, value]) => name.toLowerCase() === 'content-type'
+    && value.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream');
+  let line = '', overflow = false, cr = false, dataCount = 0, doneData = false;
+  return {
+    done: false,
+    feed(chunk) {
+      if (!enabled || this.done) return;
+      for (const byte of chunk) {
+        if (byte === 10 && cr) { cr = false; continue; }
+        cr = byte === 13;
+        if (byte === 10 || byte === 13) {
+          if (!line && !overflow) {
+            this.done = dataCount === 1 && doneData;
+            dataCount = 0;
+            doneData = false;
+          } else if (line === 'data' || line.startsWith('data:')) {
+            dataCount = Math.min(2, dataCount + 1);
+            doneData = !overflow && (line === 'data:[DONE]' || line === 'data: [DONE]');
+          }
+          line = ''; overflow = false;
+          if (this.done) return;
+        } else if (line.length < 16) {
+          line += String.fromCharCode(byte);
+        } else {
+          overflow = true;
+        }
+      }
+    },
+  };
+}
+
 /**
  * A `fetch` that sends every request through `client` in `mode`. Pass it as the
  * `fetch` option of an OpenAI or Anthropic client. `onArtifact` receives each
  * Artifact once its response body has been read to the end. A provider error
  * response is passed through but never sealed, and a body that is never read
- * produces no artifact.
+ * produces no artifact. Closing an SSE stream after its complete `[DONE]` event
+ * finishes collecting its artifact; closing earlier cancels it.
  *
  * The provider has already answered by the time an artifact is ready, so a
  * failure to produce or keep one never fails the model call. It goes to
@@ -136,6 +170,17 @@ function createFetch(client, options) {
       release();
       return new Response(null, { status: response.status, headers: response.headers });
     }
+    const completion = sseCompletion(response.headers);
+    let finishing;
+    const finish = () => finishing ??= (async () => {
+      if (!SEALABLE(response.status)) return;
+      try {
+        await onArtifact({ ...(await response.artifact()), context });
+      } catch (error) {
+        try { await onError(error); } catch { /* Never retry a paid model call. */ }
+      }
+    })();
+    let cancelled = false;
     let onAbort;
     const body = new ReadableStream({
       start(controller) {
@@ -148,33 +193,33 @@ function createFetch(client, options) {
       async pull(controller) {
         try {
           const chunk = await response.nextChunk();
+          if (cancelled) return;
           if (chunk) {
+            completion.feed(chunk);
             controller.enqueue(new Uint8Array(chunk));
             return;
           }
           signal.removeEventListener('abort', onAbort);
           open = false;
-          if (SEALABLE(response.status)) {
-            try {
-              await onArtifact({ ...(await response.artifact()), context });
-            } catch (error) {
-              try {
-                await onError(error);
-              } catch {
-                // A failing error handler must not fail the model call either.
-              }
-            }
-          }
+          await finish();
+          if (cancelled) return;
           controller.close();
         } catch (error) {
           signal.removeEventListener('abort', onAbort);
-          controller.error(error);
+          if (!cancelled) controller.error(error);
           release();
         }
       },
-      cancel() {
+      async cancel() {
+        cancelled = true;
         signal.removeEventListener('abort', onAbort);
-        release();
+        try {
+          // OpenAI cancels at [DONE] without requiring HTTP EOF. Finish that
+          // completed exchange; a genuine early cancellation still releases it.
+          if (completion.done) await finish();
+        } finally {
+          release();
+        }
       },
     });
     return new Response(body, { status: response.status, headers: response.headers });

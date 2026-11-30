@@ -351,5 +351,96 @@ class ProviderClientTest(unittest.TestCase):
         self.assertEqual(artifacts, ["artifact"])
 
 
+@unittest.skipUnless(importlib.util.find_spec("openai"), "install openai to test its streaming client")
+class StreamingCompletionTest(unittest.TestCase):
+    frame = b'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}\n\n'
+
+    def test_openai_completion_keeps_exactly_one_artifact_sync_and_async(self):
+        from openai import OpenAI, AsyncOpenAI
+
+        for asynchronous in (False, True):
+            for mode in ("witnessed", "notarized"):
+                for ending in (b"data: [DONE]\n\n", b"data:[DONE]\r\n\r\n", b"data: [DONE]\r\r"):
+                    for split in range(1, len(ending)):
+                        with self.subTest(asynchronous=asynchronous, mode=mode, ending=ending, split=split):
+                            fake = FakeClient(FakeResponse(200, [self.frame, ending[:split], ending[split:], b": trailing\n\n"]))
+                            artifacts = []
+                            options = dict(mode=mode, on_artifact=artifacts.append)
+                            if mode == "notarized":
+                                options["key"] = CaptureKey.generate()
+                            if asynchronous:
+                                async def run():
+                                    transport = AsyncCaptureTransport(fake, **options)
+                                    async with AsyncOpenAI(api_key="test", max_retries=0, http_client=httpx2.AsyncClient(transport=transport)) as api:
+                                        async with await api.chat.completions.create(model="test", messages=[], stream=True) as stream:
+                                            return "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+                                text = asyncio.run(run())
+                            else:
+                                transport = CaptureTransport(fake, **options)
+                                with OpenAI(api_key="test", max_retries=0, http_client=httpx2.Client(transport=transport)) as api:
+                                    with api.chat.completions.create(model="test", messages=[], stream=True) as stream:
+                                        text = "".join(chunk.choices[0].delta.content or "" for chunk in stream)
+                            self.assertEqual(text, "hello")
+                            self.assertEqual(artifacts, ["artifact"])
+                            self.assertEqual(fake.response.artifacts_taken, 1)
+                            self.assertEqual(fake.response._chunks, [])
+                            self.assertTrue(fake.response.closed)
+
+    def test_async_openai_cleanup_deadline_does_not_abandon_artifact(self):
+        import time
+        from openai import AsyncOpenAI
+
+        class SlowArtifact(FakeResponse):
+            def artifact(self, context=None):
+                time.sleep(0.2)  # Longer than OpenAI's 100 ms cleanup deadline.
+                return super().artifact(context)
+
+        async def run():
+            fake = FakeClient(SlowArtifact(200, [self.frame + b"data: [DONE]\n\n"]))
+            artifacts = []
+            transport = AsyncCaptureTransport(fake, mode="witnessed", on_artifact=artifacts.append)
+            async with AsyncOpenAI(api_key="test", max_retries=0, http_client=httpx2.AsyncClient(transport=transport)) as api:
+                async with await api.chat.completions.create(model="test", messages=[], stream=True) as stream:
+                    text = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+            self.assertEqual(text, "hello")
+            self.assertEqual(artifacts, ["artifact"])
+            self.assertEqual(fake.response.artifacts_taken, 1)
+
+        asyncio.run(run())
+
+    def test_close_only_finishes_a_complete_sse_sentinel(self):
+        for content_type, payload in [
+            (b"application/json", b"data: [DONE]\n\n"),
+            (b"text/event-stream", b'data: {"content":"[DONE]"}\n\n'),
+            (b"text/event-stream", b"data: [DONE]\n"),
+            (b"text/event-stream", b"data: other\ndata: [DONE]\n\n"),
+            (b"text/event-stream", b"data: [DONE]" + b" " * 10000 + b"\n\n"),
+        ]:
+            with self.subTest(payload=payload[:60], content_type=content_type):
+                fake = FakeClient(FakeResponse(200, [payload, b"unread"], content_type=content_type))
+                artifacts = []
+                with httpx2.Client(transport=CaptureTransport(fake, mode="witnessed", on_artifact=artifacts.append)) as http:
+                    with http.stream("POST", "https://api.openai.com/v1/chat/completions") as response:
+                        self.assertEqual(next(response.iter_bytes()), payload)
+                self.assertEqual(artifacts, [])
+                self.assertEqual(fake.response._chunks, [b"unread"])
+                self.assertTrue(fake.response.closed)
+
+    def test_completion_timeout_and_callback_failures_do_not_fail_or_retry_model_call(self):
+        for chunks, artifact in [([b"data: [DONE]\n\n", TIMEOUT], "unused"), ([b"data: [DONE]\n\n"], CaptureError("no receipt"))]:
+            errors = []
+            fake = FakeClient(FakeResponse(200, chunks, artifact=artifact))
+            def failed_error_handler(error):
+                errors.append(error)
+                raise RuntimeError("handler failed too")
+            transport = CaptureTransport(fake, mode="witnessed", on_artifact=lambda _: None, on_error=failed_error_handler)
+            with httpx2.Client(transport=transport, timeout=7) as http:
+                with http.stream("POST", "https://api.openai.com/v1/chat/completions") as response:
+                    next(response.iter_bytes())
+            self.assertEqual(len(errors), 1)
+            self.assertTrue(fake.response.closed)
+            self.assertTrue(all(t == 7 for t in fake.response.timeouts))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -235,3 +235,105 @@ test('aborting the signal rejects and releases a late response', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(client.closed(), 1);
 });
+
+const OpenAI = require('openai').default;
+const completionFrame = 'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":0,"model":"test","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}\n\n';
+
+test('OpenAI completion keeps one artifact across split sentinels and delayed HTTP EOF', { timeout: 5000 }, async () => {
+  for (const mode of ['witnessed', 'notarized']) {
+    for (const ending of ['data: [DONE]\n\n', 'data:[DONE]\r\n\r\n', 'data: [DONE]\r\r']) {
+      for (let split = 1; split < ending.length; split++) {
+        let taken = 0, closed = false;
+        const remaining = [completionFrame, ending.slice(0, split), ending.slice(split), ': trailing\n\n'];
+        const response = {
+          status: 200, headers: [['content-type', 'text/event-stream; charset=utf-8']],
+          async nextChunk() {
+            // Give the OpenAI client time to cancel at [DONE], before HTTP EOF.
+            await new Promise((resolve) => setImmediate(resolve));
+            return remaining.length ? Buffer.from(remaining.shift()) : null;
+          },
+          async artifact() {
+            assert.equal(closed, false);
+            taken++;
+            while (await this.nextChunk()) { /* drain the completed exchange */ }
+            return { traceId: 'trc-stream' };
+          },
+          async close() { closed = true; },
+        };
+        const client = { witness: async () => response, capture: async () => response };
+        const artifacts = [];
+        let keep;
+        const kept = new Promise((resolve) => { keep = resolve; });
+        const api = new OpenAI({ apiKey: 'test', maxRetries: 0, fetch: createFetch(client, {
+          mode, ...(mode === 'notarized' ? { key: CaptureKey.generate() } : {}),
+          onArtifact(a) { artifacts.push(a); keep(); },
+        }) });
+        const stream = await api.chat.completions.create({ model: 'test', messages: [], stream: true });
+        let text = '';
+        for await (const chunk of stream) text += chunk.choices[0].delta.content ?? '';
+        // OpenAI can resolve its iterator before its reader.cancel() has settled.
+        await kept;
+        assert.equal(text, 'hello');
+        assert.equal(taken, 1);
+        assert.equal(artifacts.length, 1);
+        assert.deepEqual(remaining, []);
+      }
+    }
+  }
+});
+
+test('only a complete SSE sentinel finishes a cancelled body', async () => {
+  for (const [type, payload] of [
+    ['application/json', 'data: [DONE]\n\n'],
+    ['text/event-stream', 'data: {"content":"[DONE]"}\n\n'],
+    ['text/event-stream', 'data: [DONE]\n'],
+    ['text/event-stream', 'data: other\ndata: [DONE]\n\n'],
+    ['text/event-stream', 'data: [DONE]' + ' '.repeat(10000) + '\n\n'],
+  ]) {
+    const client = fakeClient(200, [payload, 'unread']);
+    const witness = client.witness;
+    client.witness = async (...args) => {
+      const response = await witness(...args);
+      response.headers = [['content-type', type]];
+      return response;
+    };
+    const response = await createFetch(client, { mode: 'witnessed', onArtifact() { assert.fail('unexpected artifact'); } })(
+      'https://api.openai.com/v1/chat/completions', { method: 'POST' },
+    );
+    const reader = response.body.getReader();
+    await reader.read();
+    await reader.cancel();
+    assert.equal(client.artifactsTaken(), 0);
+    assert.equal(client.closed(), 1);
+  }
+});
+
+test('a completion artifact failure goes to onError even when its handler throws', async () => {
+  const client = fakeClient(200, ['data: [DONE]\n\n', 'tail'], { artifact: new Error('no receipt') });
+  const errors = [];
+  const response = await createFetch(client, {
+    mode: 'witnessed', onArtifact() { assert.fail('unexpected artifact'); },
+    onError(error) { errors.push(error.message); throw new Error('handler failed too'); },
+  })('https://api.openai.com/v1/chat/completions', { method: 'POST' });
+  const reader = response.body.getReader();
+  await reader.read();
+  await reader.cancel();
+  assert.deepEqual(errors, ['no receipt']);
+  assert.equal(client.artifactsTaken(), 1);
+});
+
+
+test('breaking out of the real OpenAI stream releases the exchange without an artifact', async () => {
+  const client = fakeClient(200, [completionFrame, completionFrame, completionFrame]);
+  const api = new OpenAI({ apiKey: 'test', maxRetries: 0, fetch: createFetch(client, {
+    mode: 'witnessed', onArtifact() { assert.fail('unexpected artifact'); },
+  }) });
+  const stream = await api.chat.completions.create({ model: 'test', messages: [], stream: true });
+  for await (const chunk of stream) {
+    assert.equal(chunk.choices[0].delta.content, 'hello');
+    break;
+  }
+  assert.equal(client.closed(), 1);
+  assert.equal(client.artifactsTaken(), 0);
+  assert.equal(client.sent.length, 1);
+});
