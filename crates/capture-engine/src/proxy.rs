@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -28,7 +28,7 @@ use capture_core::{
 };
 use http_body_util::BodyExt as _;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
@@ -102,6 +102,78 @@ pub struct CaptureContext {
     direct_upstream: Arc<dyn DirectUpstreamConnector>,
     tasks: CaptureTasks,
     serial: Arc<Mutex<u64>>,
+    buffered_request_capacity: Arc<Semaphore>,
+}
+
+/// Limits request bodies held in the gateway across all organizations.
+const BUFFERED_REQUEST_CAPACITY_BYTES: usize = 256 << 20;
+const REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_BUDGET_CHUNK_BYTES: usize = 1 << 20;
+
+#[derive(Debug)]
+struct BodyCapacityError;
+
+#[derive(Debug, thiserror::Error)]
+#[error("provider request body read timed out")]
+struct RequestBodyTimeout;
+
+impl std::fmt::Display for BodyCapacityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Capture request capacity is temporarily full")
+    }
+}
+
+impl std::error::Error for BodyCapacityError {}
+
+struct BufferedRequestBudget {
+    capacity: Arc<Semaphore>,
+    permits: Vec<OwnedSemaphorePermit>,
+    reserved_bytes: usize,
+}
+
+// Bytes clones and slices keep the reservation alive, including when the
+// HTTP connection continues sending a body after response headers arrive.
+struct BufferedRequestBody {
+    bytes: Bytes,
+    _budget: BufferedRequestBudget,
+}
+
+impl AsRef<[u8]> for BufferedRequestBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl BufferedRequestBudget {
+    fn new(capacity: Arc<Semaphore>) -> Self {
+        Self {
+            capacity,
+            permits: Vec::new(),
+            reserved_bytes: 0,
+        }
+    }
+
+    fn reserve_for(&mut self, body_bytes: usize) -> Result<()> {
+        // BytesMut can retain excess capacity when it grows. Charge twice
+        // the collected length, rounded up to a MiB, before copying a chunk.
+        let charged = body_bytes
+            .checked_mul(2)
+            .ok_or(BodyCapacityError)?
+            .div_ceil(BODY_BUDGET_CHUNK_BYTES)
+            .checked_mul(BODY_BUDGET_CHUNK_BYTES)
+            .ok_or(BodyCapacityError)?;
+        let additional = charged.saturating_sub(self.reserved_bytes);
+        if additional > 0 {
+            let permit = self
+                .capacity
+                .clone()
+                .try_acquire_many_owned(u32::try_from(additional).map_err(|_| BodyCapacityError)?)
+                .map_err(|_| BodyCapacityError)?;
+            self.permits.push(permit);
+            self.reserved_bytes = charged;
+        }
+        Ok(())
+    }
 }
 
 impl CaptureContext {
@@ -124,6 +196,7 @@ impl CaptureContext {
             direct_upstream,
             tasks: CaptureTasks::default(),
             serial: Arc::new(Mutex::new(0)),
+            buffered_request_capacity: Arc::new(Semaphore::new(BUFFERED_REQUEST_CAPACITY_BYTES)),
         }
     }
 
@@ -149,6 +222,7 @@ impl CaptureContext {
             direct_upstream: self.direct_upstream.clone(),
             tasks: self.tasks.clone(),
             serial: self.serial.clone(),
+            buffered_request_capacity: self.buffered_request_capacity.clone(),
         }
     }
 
@@ -169,6 +243,10 @@ pub async fn handle(ctx: CaptureContext, request: Request) -> Response {
                     "hosted_admission"
                 } else if notary_admission_error(&error).is_some() {
                     "notary_capacity"
+                } else if error.is::<BodyCapacityError>() {
+                    "request_capacity"
+                } else if error.is::<RequestBodyTimeout>() {
+                    "request_timeout"
                 } else {
                     "proxy_error"
                 },
@@ -281,6 +359,18 @@ fn proxy_failure_cause(error: &anyhow::Error) -> &'static str {
 }
 
 fn proxy_error_response(error: &anyhow::Error) -> Response {
+    if error.is::<RequestBodyTimeout>() {
+        return (
+            StatusCode::REQUEST_TIMEOUT,
+            axum::Json(serde_json::json!({
+                "error": { "message": "Provider request body read timed out" }
+            })),
+        )
+            .into_response();
+    }
+    if error.is::<BodyCapacityError>() {
+        return buffered_request_capacity_response();
+    }
     if let Some(admission) = hosted_admission_failure(error) {
         let body = serde_json::json!({
             "error": {
@@ -428,6 +518,7 @@ async fn handle_inner(ctx: CaptureContext, request: Request) -> Result<Response>
         .await;
     }
     let notary = ctx.mode.notary().await?;
+    let body_budget = BufferedRequestBudget::new(ctx.buffered_request_capacity.clone());
     outbound_headers.remove(http::header::ACCEPT_ENCODING);
     outbound_headers.insert(
         http::header::HOST,
@@ -447,6 +538,7 @@ async fn handle_inner(ctx: CaptureContext, request: Request) -> Result<Response>
             outbound_headers,
             &parts.headers,
             body,
+            body_budget,
         )
         .await;
     }
@@ -458,6 +550,7 @@ async fn handle_inner(ctx: CaptureContext, request: Request) -> Result<Response>
             request_header_bytes,
             ctx.settings.max_attestable_http_bytes,
             ctx.settings.max_frame_bytes,
+            Some(body_budget),
             || ctx.admission.capture(),
         )
         .await?;
@@ -747,9 +840,11 @@ async fn witnessed_provider_request(
     outbound_headers: HeaderMap,
     request_headers: &HeaderMap,
     body: Body,
+    body_budget: BufferedRequestBudget,
 ) -> Result<Response> {
     let host = provider.host();
-    let input = collect_request_body(body, MAX_WITNESSED_REQUEST_BODY_BYTES).await?;
+    let input =
+        collect_request_body(body, MAX_WITNESSED_REQUEST_BODY_BYTES, Some(body_budget)).await?;
     // Admission is issued after the body is read, like a Notarized capture,
     // so a ticket is never spent on a request that cannot be sent.
     let admission = ctx.admission.witness().await?;
@@ -1022,24 +1117,50 @@ async fn direct_provider_request(
     Ok(response)
 }
 
-async fn collect_request_body(mut body: Body, maximum: usize) -> Result<Bytes> {
-    let mut collected = BytesMut::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame?;
-        if let Ok(data) = frame.into_data() {
-            let length = collected
-                .len()
-                .checked_add(data.len())
-                .ok_or_else(|| anyhow::anyhow!("request body byte count overflow"))?;
-            if length > maximum {
-                bail!(
-                    "provider request body exceeds the {maximum}-byte maximum attestable HTTP budget"
-                );
+async fn collect_request_body(
+    mut body: Body,
+    maximum: usize,
+    mut budget: Option<BufferedRequestBudget>,
+) -> Result<Bytes> {
+    tokio::time::timeout(REQUEST_BODY_READ_TIMEOUT, async {
+        let mut collected = BytesMut::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame?;
+            if let Ok(data) = frame.into_data() {
+                let length = collected
+                    .len()
+                    .checked_add(data.len())
+                    .ok_or_else(|| anyhow::anyhow!("request body byte count overflow"))?;
+                if length > maximum {
+                    bail!(
+                        "provider request body exceeds the {maximum}-byte maximum attestable HTTP budget"
+                    );
+                }
+                if let Some(budget) = budget.as_mut() {
+                    budget.reserve_for(length)?;
+                }
+                collected.extend_from_slice(&data);
             }
-            collected.extend_from_slice(&data);
         }
-    }
-    Ok(collected.freeze())
+        let bytes = collected.freeze();
+        Ok(match budget.take() {
+            Some(budget) => Bytes::from_owner(BufferedRequestBody { bytes, _budget: budget }),
+            None => bytes,
+        })
+    })
+    .await
+    .map_err(|_| RequestBodyTimeout)?
+}
+
+fn buffered_request_capacity_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(http::header::RETRY_AFTER, "1")],
+        axum::Json(serde_json::json!({
+            "error": { "message": "Capture request capacity is temporarily full" }
+        })),
+    )
+        .into_response()
 }
 
 async fn collect_request_then_admit<F, Fut>(
@@ -1047,6 +1168,7 @@ async fn collect_request_then_admit<F, Fut>(
     request_header_bytes: usize,
     local_max_attestable_http_bytes: usize,
     local_max_frame_bytes: usize,
+    body_budget: Option<BufferedRequestBudget>,
     issue_admission: F,
 ) -> Result<(Bytes, Option<AdmissionTicket>, usize, usize)>
 where
@@ -1060,7 +1182,7 @@ where
                 "provider request headers exceed the {local_max_attestable_http_bytes}-byte maximum attestable HTTP budget"
             )
         })?;
-    let input = collect_request_body(body, local_body_limit).await?;
+    let input = collect_request_body(body, local_body_limit, body_budget).await?;
     let admission = issue_admission().await?;
     let effective_attestable_http_bytes = admission
         .as_ref()
@@ -1720,13 +1842,107 @@ mod tests {
     #[tokio::test]
     async fn request_collection_enforces_the_attestable_byte_budget() {
         assert_eq!(
-            collect_request_body(Body::from("abc"), 3).await.unwrap(),
+            collect_request_body(Body::from("abc"), 3, None)
+                .await
+                .unwrap(),
             Bytes::from_static(b"abc")
         );
-        let error = collect_request_body(Body::from("abcd"), 3)
+        let error = collect_request_body(Body::from("abcd"), 3, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("maximum attestable HTTP budget"));
+    }
+
+    #[tokio::test]
+    async fn captured_requests_reject_when_the_shared_body_budget_is_full() {
+        let state = state();
+        let _held = state
+            .ctx
+            .buffered_request_capacity
+            .clone()
+            .try_acquire_many_owned(BUFFERED_REQUEST_CAPACITY_BYTES as u32)
+            .unwrap();
+        let other_organization = state.ctx.for_organization(
+            state.ctx.mode.clone(),
+            state.ctx.captures.clone(),
+            state.ctx.admission.clone(),
+            state.ctx.vault.clone(),
+        );
+        let response = handle(
+            other_organization,
+            Request::post("/openai/v1/responses")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_TYPE],
+            "application/json"
+        );
+        assert_eq!(
+            response.headers().get(http::header::RETRY_AFTER).unwrap(),
+            "1"
+        );
+    }
+
+    #[tokio::test]
+    async fn buffered_body_keeps_its_reservation_until_the_last_slice_is_dropped() {
+        let capacity = Arc::new(Semaphore::new(BODY_BUDGET_CHUNK_BYTES));
+        let body = collect_request_body(
+            Body::from("abc"),
+            3,
+            Some(BufferedRequestBudget::new(capacity.clone())),
+        )
+        .await
+        .unwrap();
+        let clone = body.clone();
+        let slice = body.slice(1..2);
+        drop(body);
+        drop(clone);
+        assert_eq!(capacity.available_permits(), 0);
+        assert!(
+            BufferedRequestBudget::new(capacity.clone())
+                .reserve_for(1)
+                .is_err()
+        );
+        assert_eq!(slice.as_ref(), b"b");
+        drop(slice);
+        assert_eq!(capacity.available_permits(), BODY_BUDGET_CHUNK_BYTES);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_body_read_times_out_and_releases_its_reservation() {
+        let capacity = Arc::new(Semaphore::new(BODY_BUDGET_CHUNK_BYTES));
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        sender.send(Ok(Bytes::from_static(b"a"))).await.unwrap();
+        let error = collect_request_body(
+            Body::from_stream(ReceiverStream::new(receiver)),
+            3,
+            Some(BufferedRequestBudget::new(capacity.clone())),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<RequestBodyTimeout>());
+        assert_eq!(
+            proxy_error_response(&error).status(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        assert_eq!(capacity.available_permits(), BODY_BUDGET_CHUNK_BYTES);
+        drop(sender);
+    }
+
+    #[test]
+    fn small_bodies_share_the_budget_without_reserving_the_maximum() {
+        let capacity = Arc::new(Semaphore::new(2 * BODY_BUDGET_CHUNK_BYTES));
+        let mut first = BufferedRequestBudget::new(capacity.clone());
+        let mut second = BufferedRequestBudget::new(capacity.clone());
+        first.reserve_for(1).unwrap();
+        second.reserve_for(1).unwrap();
+        assert_eq!(capacity.available_permits(), 0);
+        assert!(first.reserve_for(BODY_BUDGET_CHUNK_BYTES).is_err());
+        drop(second);
+        first.reserve_for(BODY_BUDGET_CHUNK_BYTES).unwrap();
     }
 
     /// An organization whose hosted capture allowance is exhausted.
@@ -2261,6 +2477,7 @@ mod tests {
             2,
             64,
             128,
+            None,
             move || async move {
                 let _ = admitted_sender.send(());
                 Ok(None)
@@ -2293,6 +2510,7 @@ mod tests {
             8,
             128,
             256,
+            None,
             || async {
                 Ok(Some(AdmissionTicket {
                     ticket: "redacted-one-operation-ticket".to_owned(),
@@ -2315,6 +2533,7 @@ mod tests {
             8,
             128,
             256,
+            None,
             || async {
                 Ok(Some(AdmissionTicket {
                     ticket: "redacted-one-operation-ticket".to_owned(),
