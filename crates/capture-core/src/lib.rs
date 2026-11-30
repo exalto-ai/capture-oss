@@ -1647,7 +1647,15 @@ async fn run_capture_session(
                 .accept()
                 .await
                 .map_err(classify_tlsn_session_failure)?
-                .run(upstream.compat())
+                // TLS framing and handshake traffic need headroom beyond the
+                // authenticated application-data allowance. Bound them while
+                // proxying so a peer cannot fill the transcript buffers first.
+                .run_bounded(
+                    upstream.compat(),
+                    max_transcript_bytes
+                        .saturating_mul(2)
+                        .saturating_add(1 << 20),
+                )
                 .await
                 .map_err(classify_tlsn_session_failure)?;
             (verifier, server_name)
