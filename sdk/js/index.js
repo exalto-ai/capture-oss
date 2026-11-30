@@ -24,7 +24,7 @@ function rethrowCoded(error) {
   throw coded(error);
 }
 
-for (const name of ['witness', 'capture', 'notarize']) {
+for (const name of ['witness', 'capture', 'notarize', 'allowedProviderHosts']) {
   const call = native.Client.prototype[name];
   native.Client.prototype[name] = function (...args) {
     return call.apply(this, args).catch(rethrowCoded);

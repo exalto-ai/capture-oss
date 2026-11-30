@@ -1,18 +1,19 @@
-//! The exact provider request the notary session sends, to one of the fixed
-//! provider hosts capture-core allows.
+//! Provider request shaping. Hosted policy is fetched by the client; the notary
+//! independently authorizes every selected hostname.
 
 use anyhow::{Context as _, Result, bail};
 use bytes::Bytes;
 use capture_core::{
     HttpRequestBody, attestable_request_header_bytes, chunked_request_body,
-    providers::{PROVIDER_HOSTS, ProviderHost, hop_by_hop_header_names, provider_host},
+    providers::{hop_by_hop_header_names, provider_host, valid_provider_hostname},
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use url::Url;
 
 /// The provider request, shaped exactly as a capture service sends it.
 pub(crate) struct ProviderRequest {
-    pub(crate) provider: &'static ProviderHost,
+    pub(crate) provider_name: String,
+    pub(crate) host: String,
     pub(crate) method: Method,
     pub(crate) uri: Uri,
     pub(crate) headers: HeaderMap,
@@ -35,22 +36,21 @@ impl ProviderRequest {
             bail!("provider URLs must use the default HTTPS port");
         }
         let host = url.host_str().context("provider URL has no host")?;
-        let provider = provider_host(host).with_context(|| {
-            format!(
-                "{host} is not a supported provider; use one of {}",
-                PROVIDER_HOSTS
-                    .iter()
-                    .map(|provider| provider.host)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        })?;
-        if !provider.allows_path(url.path()) {
-            bail!(
-                "{} is not a path that can be captured on {host}",
-                url.path()
-            );
+        if !valid_provider_hostname(host) {
+            bail!("provider URL must name an explicit DNS hostname");
         }
+        let provider_name = if let Some(provider) = provider_host(host) {
+            if !provider.allows_path(url.path()) {
+                bail!(
+                    "{} is not a path that can be captured on {host}",
+                    url.path()
+                );
+            }
+            provider.name.to_owned()
+        } else {
+            // Compatibility with an API does not establish upstream identity.
+            host.to_owned()
+        };
         let path_and_query = match url.query() {
             Some(query) => format!("{}?{query}", url.path()),
             None => url.path().to_owned(),
@@ -64,11 +64,11 @@ impl ProviderRequest {
                 outbound.append(name, value.clone());
             }
         }
-        // The SDK opens its own provider connection, so `Host` is the fixed
-        // provider's. Identity encoding keeps the disclosed response readable.
+        // `Host` names the selected endpoint, regardless of caller headers.
+        // Identity encoding keeps the disclosed response readable.
         outbound.remove(http::header::HOST);
         outbound.remove(http::header::ACCEPT_ENCODING);
-        outbound.insert(http::header::HOST, HeaderValue::from_static(provider.host));
+        outbound.insert(http::header::HOST, HeaderValue::from_str(host)?);
         outbound.insert(
             http::header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
@@ -82,7 +82,8 @@ impl ProviderRequest {
             }
         }
         Ok(Self {
-            provider,
+            provider_name,
+            host: host.to_owned(),
             method,
             uri,
             headers: outbound,
@@ -136,7 +137,7 @@ mod tests {
             Bytes::from_static(b"{}"),
         )
         .unwrap();
-        assert_eq!(request.provider.name, "anthropic");
+        assert_eq!(request.provider_name, "anthropic");
         assert_eq!(request.uri, "/v1/messages?beta=true");
         assert_eq!(request.headers["host"], "api.anthropic.com");
         assert_eq!(request.headers["accept-encoding"], "identity");
@@ -150,11 +151,47 @@ mod tests {
             Bytes::new(),
         )
         .unwrap();
-        assert_eq!(codex.provider.host, "chatgpt.com");
+        assert_eq!(codex.host, "chatgpt.com");
     }
 
     #[test]
-    fn refuses_anything_but_a_fixed_https_provider() {
+    fn custom_gateway_preserves_path_query_body_and_credential_redaction() {
+        let request = ProviderRequest::new(
+            Method::POST,
+            "https://gateway.example/company/anthropic/v1/messages?beta=true",
+            &headers(&[
+                ("x-api-key", "test-secret"),
+                ("x-gateway-route", "research"),
+                ("host", "api.anthropic.com"),
+            ]),
+            Bytes::from_static(br#"{"model":"claimed-model"}"#),
+        )
+        .unwrap();
+        assert_eq!(request.provider_name, "gateway.example");
+        assert_eq!(request.host, "gateway.example");
+        assert_eq!(request.uri, "/company/anthropic/v1/messages?beta=true");
+        assert_eq!(request.headers["host"], "gateway.example");
+        assert!(request.headers["x-api-key"].is_sensitive());
+        assert_eq!(request.headers["x-gateway-route"], "research");
+        assert_eq!(request.body, br#"{"model":"claimed-model"}"#[..]);
+    }
+
+    #[test]
+    fn custom_hosts_cannot_weaken_url_and_builtin_path_rules() {
+        for url in [
+            "http://gateway.example/v1/messages",
+            "https://gateway.example:8443/v1/messages",
+            "https://user:password@gateway.example/v1/messages",
+            "https://chatgpt.com/backend-api/conversation",
+        ] {
+            assert!(
+                ProviderRequest::new(Method::POST, url, &HeaderMap::new(), Bytes::new()).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_invalid_provider_urls() {
         for (method, url) in [
             (Method::GET, "https://api.openai.com/v1/models"),
             (Method::POST, "http://api.openai.com/v1/responses"),
@@ -163,7 +200,7 @@ mod tests {
                 Method::POST,
                 "https://user:pass@api.openai.com/v1/responses",
             ),
-            (Method::POST, "https://example.com/v1/responses"),
+            (Method::POST, "https://127.0.0.1/v1/responses"),
             (Method::POST, "https://chatgpt.com/backend-api/conversation"),
         ] {
             assert!(

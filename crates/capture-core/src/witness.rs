@@ -455,8 +455,9 @@ fn witness_client_config(roots: OuterRootCertStore) -> ClientConfig {
 async fn connect_upstream(
     server_name: &str,
     tls: Arc<ClientConfig>,
+    public_upstream_only: bool,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let socket = TcpStream::connect((server_name, 443))
+    let socket = crate::upstream::connect(server_name, public_upstream_only)
         .await
         .with_context(|| format!("connecting to provider {server_name}"))?;
     socket.set_nodelay(true)?;
@@ -473,6 +474,7 @@ pub(crate) async fn run_witness_session<S>(
     socket: S,
     signing_key: Arc<SigningKey>,
     allowed_hosts: Arc<Vec<String>>,
+    public_upstream_only: bool,
     max_witness_bytes: usize,
     usage_recorder: Option<AuthenticatedBytesRecorder>,
 ) -> SessionRunResult<usize>
@@ -486,7 +488,9 @@ where
         allowed_hosts,
         max_witness_bytes,
         usage_recorder,
-        move |server_name| async move { connect_upstream(&server_name, tls).await },
+        move |server_name| async move {
+            connect_upstream(&server_name, tls, public_upstream_only).await
+        },
     )
     .await
 }

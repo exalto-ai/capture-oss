@@ -18,8 +18,8 @@ pub enum ErrorCode {
     /// Undertext refused the session: the organization's allowance or plan
     /// doesn't cover it.
     AllowanceExhausted,
-    /// Undertext refused the API key: unknown, revoked, or without the scope
-    /// the call needs.
+    /// The API key is unknown, revoked, or missing a scope, or the
+    /// organization policy disables the requested provider domain.
     Unauthorized,
     /// Undertext's API or the notary couldn't be reached. Trying again later may
     /// work.

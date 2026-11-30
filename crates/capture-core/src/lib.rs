@@ -80,6 +80,7 @@ pub mod public;
 pub mod public_safety;
 pub mod registry;
 pub mod telemetry;
+mod upstream;
 #[cfg(feature = "vault")]
 pub mod vault;
 pub mod witness;
@@ -453,6 +454,8 @@ impl fmt::Debug for NotarySessionPrelude {
 /// Effective limits and optional bindings for one admitted notary session.
 #[derive(Clone, Debug)]
 pub struct NotarySessionLimits {
+    /// Only connect to checked public IP addresses, resolved by the notary.
+    pub public_upstream_only: bool,
     pub expected_record_digest: Option<[u8; 32]>,
     pub expected_transcript_bytes: Option<usize>,
     pub session_timeout: Duration,
@@ -1378,6 +1381,7 @@ pub async fn run_notary_session(
         prelude.mode(),
         signing_key,
         allowed_hosts,
+        false,
         max_total_private_chunk_bytes,
         witness::DEFAULT_MAX_WITNESS_BYTES,
         max_frame_bytes,
@@ -1524,6 +1528,7 @@ pub async fn run_notary_session_with_limits_after_prelude(
         mode,
         signing_key,
         allowed_hosts,
+        limits.public_upstream_only,
         limits.max_total_private_chunk_bytes,
         limits.max_witness_bytes,
         limits.max_frame_bytes,
@@ -1547,6 +1552,7 @@ async fn run_notary_session_with_limits(
     mode: NotarySessionMode,
     signing_key: Arc<SigningKey>,
     allowed_hosts: Arc<Vec<String>>,
+    public_upstream_only: bool,
     max_total_private_chunk_bytes: usize,
     max_witness_bytes: usize,
     max_frame_bytes: usize,
@@ -1562,6 +1568,7 @@ async fn run_notary_session_with_limits(
                 socket,
                 signing_key,
                 allowed_hosts,
+                public_upstream_only,
                 max_witness_bytes,
                 usage_recorder,
             )
@@ -1572,6 +1579,7 @@ async fn run_notary_session_with_limits(
                 socket,
                 signing_key,
                 allowed_hosts,
+                public_upstream_only,
                 max_total_private_chunk_bytes,
                 max_frame_bytes,
                 usage_recorder,
@@ -1598,6 +1606,7 @@ async fn run_capture_session(
     socket: TcpStream,
     signing_key: Arc<SigningKey>,
     allowed_hosts: Arc<Vec<String>>,
+    public_upstream_only: bool,
     max_transcript_bytes: usize,
     max_frame_bytes: usize,
     usage_recorder: Option<AuthenticatedBytesRecorder>,
@@ -1641,9 +1650,9 @@ async fn run_capture_session(
                     "rejected disallowed provider hostname: {server_name}"
                 )));
             }
-            let upstream = TcpStream::connect((server_name.as_str(), 443))
+            let upstream = upstream::connect(&server_name, public_upstream_only)
                 .await
-                .map_err(|error| NotarySessionFailure::service(error.into()))?;
+                .map_err(NotarySessionFailure::service)?;
             upstream
                 .set_nodelay(true)
                 .map_err(|error| NotarySessionFailure::service(error.into()))?;
@@ -2521,6 +2530,7 @@ mod tests {
                 Arc::new(signing_key),
                 Arc::new(Vec::new()),
                 NotarySessionLimits {
+                    public_upstream_only: false,
                     expected_record_digest: None,
                     expected_transcript_bytes: None,
                     session_timeout: Duration::from_secs(60),

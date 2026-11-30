@@ -50,6 +50,7 @@ class Response:
 
 class Client:
     def __init__(self, notary: Notary) -> None: ...
+    def allowed_provider_hosts(self) -> Optional[list[str]]: ...
     def witness(
         self,
         method: str,

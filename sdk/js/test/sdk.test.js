@@ -21,11 +21,19 @@ test('notary configuration is validated', () => {
   assert.throws(() => new Notary('tls://notary.example:443', 'not-a-key'));
 });
 
-test('only POST to a fixed provider is sent', async () => {
+test('self-hosted policy is authoritative without local opt-in', async () => {
+  const client = new Client(new Notary('tcp://127.0.0.1:1', NOTARY_KEY));
+  assert.equal(await client.allowedProviderHosts(), null);
+  const request = { method: 'POST', url: 'https://gateway.example/prefix/v1/messages', headers: [], body: Buffer.from('{}') };
+  await assert.rejects(client.witness(request), { code: 'unavailable' });
+  await assert.rejects(client.capture(request, CaptureKey.generate()), { code: 'unavailable' });
+});
+
+test('only POST to a valid HTTPS provider URL is sent', async () => {
   const client = new Client(new Notary('tls://notary.example:443', NOTARY_KEY));
   for (const [method, url] of [
     ['GET', 'https://api.openai.com/v1/models'],
-    ['POST', 'https://example.com/v1/responses'],
+    ['POST', 'https://127.0.0.1/v1/responses'],
   ]) {
     await assert.rejects(client.witness({ method, url, headers: [], body: Buffer.from('{}') }), (error) => {
       assert.equal(error.code, 'not_capturable');

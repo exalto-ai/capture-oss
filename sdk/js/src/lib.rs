@@ -143,6 +143,12 @@ impl Client {
         }
     }
 
+    /// Fetch the organization's current allowed hosts. Self-hosted notaries return null.
+    #[napi]
+    pub async fn allowed_provider_hosts(&self) -> Result<Option<Vec<String>>> {
+        self.inner.allowed_provider_hosts().await.map_err(error)
+    }
+
     /// Sends a request in a Witnessed session. The notary receives the
     /// request, credential included; the artifact is a Sealed `.llmtrace`.
     #[napi]

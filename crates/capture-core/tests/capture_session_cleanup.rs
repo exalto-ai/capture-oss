@@ -17,6 +17,7 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 
 fn limits() -> NotarySessionLimits {
     NotarySessionLimits {
+        public_upstream_only: false,
         expected_record_digest: None,
         expected_transcript_bytes: None,
         session_timeout: Duration::from_millis(100),
@@ -90,6 +91,7 @@ async fn capture_driver_stops_on_session_cancellation() {
             Arc::new(SigningKey::from_slice(&[1u8; 32]).unwrap()),
             Arc::new(vec!["api.openai.com".to_owned()]),
             NotarySessionLimits {
+                public_upstream_only: false,
                 expected_record_digest: None,
                 expected_transcript_bytes: None,
                 session_timeout: Duration::from_millis(100),
