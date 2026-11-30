@@ -19,7 +19,8 @@ package::
 
 ``on_artifact`` receives each ``Artifact`` once its response body has been
 read to the end. A provider error response is passed through but never
-sealed. A response whose body is never read produces no artifact.
+sealed. A response whose body is never read produces no artifact. Closing an SSE stream after its complete ``[DONE]``
+event finishes collecting its artifact; closing earlier cancels it.
 
 The provider has already answered by the time an artifact is ready, so a
 failure to produce or keep one never fails the model call, which a client
@@ -136,6 +137,48 @@ def _sealable(response: Response) -> bool:
     return 200 <= response.status < 300
 
 
+class _SSECompletion:
+    """Recognize a complete [DONE] SSE event without buffering model output."""
+
+    def __init__(self, response: Response) -> None:
+        self.done = False
+        self._enabled = any(
+            name.lower() == b"content-type" and value.split(b";", 1)[0].strip().lower() == b"text/event-stream"
+            for name, value in response.headers
+        )
+        self._line = bytearray()
+        self._overflow = False
+        self._cr = False
+        self._data_count = 0
+        self._done_data = False
+
+    def feed(self, chunk: bytes) -> None:
+        if not self._enabled or self.done:
+            return
+        for byte in chunk:
+            if byte == 10 and self._cr:
+                self._cr = False
+                continue
+            self._cr = byte == 13
+            if byte in (10, 13):
+                line = bytes(self._line)
+                if not line and not self._overflow:
+                    self.done = self._data_count == 1 and self._done_data
+                    self._data_count = 0
+                    self._done_data = False
+                elif line == b"data" or line.startswith(b"data:"):
+                    self._data_count = min(2, self._data_count + 1)
+                    self._done_data = not self._overflow and line in (b"data:[DONE]", b"data: [DONE]")
+                self._line.clear()
+                self._overflow = False
+                if self.done:
+                    return
+            elif len(self._line) < 16:
+                self._line.append(byte)
+            else:
+                self._overflow = True
+
+
 class _Stream(httpx2.SyncByteStream):
     def __init__(
         self,
@@ -152,18 +195,38 @@ class _Stream(httpx2.SyncByteStream):
         self._context = context
         self._on_artifact = on_artifact
         self._on_error = on_error
+        self._completion = _SSECompletion(response)
+        self._finished = False
 
     def __iter__(self) -> Iterator[bytes]:
         while (chunk := _next_chunk(self._response, self._request, self._timeout)) is not None:
+            self._completion.feed(chunk)
             yield chunk
+        self._finish(drain=False)
+
+    def _finish(self, drain: bool = True) -> None:
+        if self._finished:
+            return
+        self._finished = True
         if _sealable(self._response):
             try:
+                if drain:
+                    while _next_chunk(self._response, self._request, self._timeout) is not None:
+                        pass
                 self._on_artifact(self._response.artifact(self._context))
             except Exception as error:
-                self._on_error(error)
+                try:
+                    self._on_error(error)
+                except Exception:
+                    pass
 
     def close(self) -> None:
-        self._response.close()
+        try:
+            # OpenAI closes at [DONE], before asking the byte stream for EOF.
+            if self._completion.done:
+                self._finish()
+        finally:
+            self._response.close()
 
 
 class _AsyncStream(httpx2.AsyncByteStream):
@@ -183,6 +246,8 @@ class _AsyncStream(httpx2.AsyncByteStream):
         self._context = context
         self._on_artifact = on_artifact
         self._on_error = on_error
+        self._completion = _SSECompletion(response)
+        self._finished = False
         self._limiter = limiter
 
     async def _run(self, function: Callable[[], Any]) -> Any:
@@ -192,20 +257,43 @@ class _AsyncStream(httpx2.AsyncByteStream):
         while (
             chunk := await self._run(lambda: _next_chunk(self._response, self._request, self._timeout))
         ) is not None:
+            self._completion.feed(chunk)
             yield chunk
-        if _sealable(self._response):
-            try:
-                artifact = await self._run(lambda: self._response.artifact(self._context))
-                result = self._on_artifact(artifact)
-                if inspect.isawaitable(result):
-                    await result
-            except Exception as error:
-                result = self._on_error(error)
-                if inspect.isawaitable(result):
-                    await result
+        await self._finish(drain=False)
+
+    async def _finish(self, drain: bool = True) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        # OpenAI's async HTTP/1.1 cleanup cancels its drain after 100 ms.
+        # Once the exchange is complete, keep that cleanup deadline from
+        # abandoning artifact collection (and its callback) in a worker thread.
+        with anyio.CancelScope(shield=True):
+            if _sealable(self._response):
+                try:
+                    if drain:
+                        while (
+                            await self._run(lambda: _next_chunk(self._response, self._request, self._timeout))
+                        ) is not None:
+                            pass
+                    artifact = await self._run(lambda: self._response.artifact(self._context))
+                    result = self._on_artifact(artifact)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as error:
+                    try:
+                        result = self._on_error(error)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:
+                        pass
 
     async def aclose(self) -> None:
-        await self._run(self._response.close)
+        try:
+            if self._completion.done:
+                await self._finish()
+        finally:
+            await self._run(self._response.close)
 
 
 class CaptureTransport(httpx2.BaseTransport):
