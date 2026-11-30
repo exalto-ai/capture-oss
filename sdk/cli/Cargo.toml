@@ -1,0 +1,27 @@
+[package]
+name = "undertext-capture-cli"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+description = "A loopback proxy that records model-provider calls with the Undertext Capture SDK"
+
+[[bin]]
+name = "undertext-capture"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
+futures-util = "0.3"
+hex = { workspace = true }
+http = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+undertext-capture = { path = "../rust" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

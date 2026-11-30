@@ -9,6 +9,7 @@ bytes go (S3, a database, a file) is up to you.
 | Rust | [`rust`](rust) | `undertext-capture`, the only implementation |
 | Python | [`python`](python) | `undertext_capture`: PyO3 bindings plus `httpx2` transports |
 | Node.js | [`js`](js) | `@undertext/capture`: napi-rs bindings plus a `fetch` for SDK clients |
+| CLI | [`cli`](cli) | `undertext-capture`: a loopback proxy over the Rust SDK, for agents you can't change |
 
 No packages are published yet; build them from this tree (below).
 
@@ -108,10 +109,30 @@ The failures a caller can act on carry a code: `not_capturable`,
 `CaptureError` subclass for each, Node.js sets `error.code`, and Rust returns it
 from `ErrorCode::of`.
 
+## Local proxy
+
+`undertext-capture proxy` runs the Rust SDK behind a loopback server, so an
+agent you can't change, such as Claude Code or Codex, records through it. It
+serves the same fixed routes as `capture-server` and writes each call's
+artifact to `--dir` once the response ends.
+
+```bash
+cargo install --locked --path cli
+undertext-capture proxy --dir captures
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic claude
+```
+
+The default is Notarized: the notary never receives plaintext or credentials,
+and each `.llmcapture` is encrypted under a capture key the CLI creates at
+`~/.config/undertext-capture/capture.key` (or `--key-file`). `--witnessed`
+writes Sealed `.llmtrace` files instead, and the notary then receives each
+request, credential included. `undertext-capture seal` turns a capture into a
+`.llmtrace`, and `undertext-capture verify` checks one.
+
 ## Build and test
 
 ```bash
-cargo test --manifest-path ../Cargo.toml -p undertext-capture
+cargo test --manifest-path ../Cargo.toml -p undertext-capture -p undertext-capture-cli
 ```
 
 ```bash
