@@ -1,0 +1,18 @@
+Undertext Capture — third-party software notices
+
+Generated from the locked Cargo dependency graph for the supported targets.
+Exalto-authored code is distributed under LICENSE-MIT. Dependencies retain
+their own licenses and copyright notices, reproduced below.
+
+{{#each licenses}}
+================================================================================
+{{name}} ({{id}})
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

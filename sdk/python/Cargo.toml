@@ -12,6 +12,9 @@ crate-type = ["cdylib"]
 [dependencies]
 anyhow = "1.0"
 undertext-capture = { path = "../rust" }
+# Maturin follows path dependencies, but not workspace path patches, when
+# collecting an sdist. Include the patched parser used by TLSNotary explicitly.
+spansy = { path = "../../vendor/tlsn-utils/spansy" }
 http = "1.5"
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
 tokio = { version = "1.54", features = ["rt-multi-thread"] }

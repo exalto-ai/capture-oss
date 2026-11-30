@@ -3955,6 +3955,7 @@ dependencies = [
  "anyhow",
  "http",
  "pyo3",
+ "spansy",
  "tokio",
  "undertext-capture",
 ]
