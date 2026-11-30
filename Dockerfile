@@ -1,6 +1,6 @@
 # The E2E test image has its own builder so a layer cache can keep compiled
 # dependencies across source changes. cargo-chef stubs out every local crate,
-# so the cooked layer changes only when a dependency or its features change.
+# so the cooked layer survives application source changes.
 # Building only the E2E binaries also avoids compiling the daemon twice.
 FROM rust:1.100-slim-trixie AS daemon-e2e-chef
 
@@ -11,7 +11,12 @@ WORKDIR /app
 FROM daemon-e2e-chef AS daemon-e2e-planner
 
 COPY . .
-RUN cargo chef prepare --recipe-path recipe.json
+# The image builds binaries, not integration tests. Otherwise cargo-chef adds
+# each new tests/*.rs file to the recipe and invalidates all cooked dependencies.
+# Only the planner disables discovery; the builder below gets the real manifests.
+# Keep dev-dependencies so the recipe still resolves with the committed lockfile.
+RUN sed -i '/^\[package\]$/a autotests = false' crates/*/Cargo.toml sdk/rust/Cargo.toml \
+    && cargo chef prepare --recipe-path recipe.json
 
 FROM daemon-e2e-chef AS daemon-e2e-builder
 
