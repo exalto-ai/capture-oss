@@ -4,7 +4,7 @@
 //! It never reads request headers, which keeps the local API credential out of
 //! the normalized public artifact.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
@@ -241,7 +241,7 @@ fn parse_anthropic(
     })
 }
 
-fn http_body<'a>(message: &'a str, name: &str) -> Result<(&'a str, String)> {
+fn http_body<'a>(message: &'a str, name: &str) -> Result<(&'a str, Cow<'a, str>)> {
     let (head, body) = message
         .split_once("\r\n\r\n")
         .or_else(|| message.split_once("\n\n"))
@@ -259,9 +259,9 @@ fn http_body<'a>(message: &'a str, name: &str) -> Result<(&'a str, String)> {
     Ok((
         line,
         if chunked {
-            decode_chunked_http_body(body, name)?
+            Cow::Owned(decode_chunked_http_body(body, name)?)
         } else {
-            body.to_owned()
+            Cow::Borrowed(body)
         },
     ))
 }
