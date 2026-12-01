@@ -11,7 +11,7 @@ Witnessed calls send plaintext and credentials to the notary operator and
 produce a signed receipt. Notarized calls keep them private from the notary
 and produce an encrypted capture; sealing it later runs the TLSNotary proof.
 
-See the [SDK documentation](https://capture.undertext.sh/docs/sdk) for usage and
+See the [Node.js SDK guide](https://capture.undertext.sh/docs/sdk-node) for usage and
 trust boundaries, and the [source tree](https://github.com/exalto-ai/capture-oss/tree/main/sdk)
 for build instructions. This package uses native bindings, with platform
 packages installed through npm's optional dependencies.
