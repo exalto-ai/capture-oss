@@ -7,6 +7,11 @@ FROM rust:1.100-slim-trixie AS daemon-e2e-chef
 RUN cargo install --locked cargo-chef --version 0.1.78 \
     && rm -rf /usr/local/cargo/registry
 WORKDIR /app
+# Cook and build with the pinned toolchain, not the image's default. The
+# floating rust tag can ship a newer patch release, and a compiler change
+# between the two steps makes the final build recompile every dependency.
+COPY rust-toolchain.toml .
+RUN rustup toolchain install
 
 FROM daemon-e2e-chef AS daemon-e2e-planner
 
