@@ -24,10 +24,24 @@ export interface CaptureClient {
 /** An artifact as `createFetch` hands it over, with its request's `captureContext` fields. */
 export type CapturedArtifact = Artifact & { context: Record<string, unknown> };
 
+/** Local, unsigned observations about one selected HTTP attempt. */
+export type AttemptResult = {
+  attemptId: string;
+  context: Record<string, unknown>;
+  httpStatus?: number;
+  traceId?: string;
+} & (
+  | { outcome: 'artifact_accepted'; artifactKind: Artifact['kind'] }
+  | { outcome: 'handler_error'; artifactKind: Artifact['kind']; error: unknown }
+  | { outcome: 'transport_error' | 'artifact_error'; error: unknown }
+  | { outcome: 'provider_error' }
+  | { outcome: 'cancelled'; error?: unknown }
+);
+
 type ArtifactHandlers = {
   onArtifact: (artifact: CapturedArtifact) => unknown;
-  /** Receives a failure to produce or keep an artifact; logs it by default. */
-  onError?: (error: unknown) => unknown;
+  /** Called once when an evidence outcome is known. Artifact acceptance means onArtifact resolved. */
+  onAttemptComplete?: (attempt: AttemptResult) => unknown;
   /**
    * Whether to capture `request`; don't read its body. A request it declines
    * goes to the provider through `forward`, unrecorded. Without it, every
@@ -48,7 +62,7 @@ export type CreateFetchOptions =
  * Artifact once its response body has been read to the end. A provider error
  * response is passed through but never sealed, and a body that is never read
  * produces no artifact. A failure to produce or keep an artifact never fails
- * the model call; it goes to `onError`. Aborting the request's signal, or
+ * the model call; it is reported through `onAttemptComplete`. Aborting the request's signal, or
  * cancelling its body, releases the provider connection and notary session.
  * A request `shouldCapture` declines goes through `forward`, unrecorded; a
  * request this fetch tries to capture and can't is never sent unrecorded.

@@ -63,7 +63,7 @@ test('verify rejects bytes that are not a trace', async () => {
   await assert.rejects(verify(Buffer.from('not a trace'), NOTARY_KEY));
 });
 
-function fakeClient(status, chunks, { artifact = { traceId: 'trc-1' }, headersAfter } = {}) {
+function fakeClient(status, chunks, { artifact = { traceId: 'trc-1', kind: 'trace' }, headersAfter } = {}) {
   const sent = [];
   let artifactsTaken = 0;
   let closed = 0;
@@ -111,7 +111,7 @@ test('createFetch streams the body, then hands over the artifact', async () => {
   });
   assert.equal(response.status, 200);
   assert.equal(await response.text(), 'data: 1\n\ndata: 2\n\n');
-  assert.deepEqual(artifacts, [{ traceId: 'trc-1', context: {} }]);
+  assert.deepEqual(artifacts, [{ traceId: 'trc-1', kind: 'trace', context: {} }]);
   const [kind, request] = client.sent[0];
   assert.equal(kind, 'witness');
   assert.equal(request.method, 'POST');
@@ -141,7 +141,7 @@ test('a request shouldCapture declines goes to forward, unrecorded', async () =>
     client.sent.map(([kind, request]) => [kind, request.url]),
     [['witness', 'https://api.openai.com/v1/responses']],
   );
-  assert.deepEqual(artifacts, [{ traceId: 'trc-1', context: {} }]);
+  assert.deepEqual(artifacts, [{ traceId: 'trc-1', kind: 'trace', context: {} }]);
   assert.throws(() => createFetch(client, { mode: 'witnessed', onArtifact() {}, shouldCapture: true }), TypeError);
 });
 
@@ -170,6 +170,52 @@ test('a provider error passes through unsealed', async () => {
   assert.equal(client.artifactsTaken(), 0);
 });
 
+test('the retired error handler cannot silently miss attempt outcomes', () => {
+  assert.throws(
+    () => createFetch(fakeClient(200, []), { mode: 'witnessed', onArtifact() {}, onError() {} }),
+    /onError was replaced by onAttemptComplete/,
+  );
+});
+
+test('a fallback keeps one local outcome per attempt under the same request ID', async () => {
+  const outcomes = [];
+  const options = {
+    mode: 'witnessed',
+    onArtifact() {},
+    onAttemptComplete(result) { outcomes.push(result); },
+  };
+  const send = (status) => createFetch(fakeClient(status, ['body']), options)(
+    'https://api.openai.com/v1/responses', { method: 'POST' },
+  );
+  const success = await captureContext({ requestId: 'r42' }, async () => {
+    const limited = await send(429);
+    assert.equal(outcomes.length, 1); // The status alone determines the evidence outcome.
+    await limited.body.cancel();
+    return send(200);
+  });
+  await success.text(); // Outside the request context.
+  assert.deepEqual(outcomes.map((r) => [r.context.requestId, r.httpStatus, r.outcome]), [
+    ['r42', 429, 'provider_error'], ['r42', 200, 'artifact_accepted'],
+  ]);
+  assert.notEqual(outcomes[0].attemptId, outcomes[1].attemptId);
+  assert.equal(outcomes[1].artifactKind, 'trace');
+  assert.equal(outcomes[1].traceId, 'trc-1');
+});
+
+test('a failed admission reports the original error without inventing a response', async () => {
+  const error = new Error('unavailable');
+  const outcomes = [];
+  const send = createFetch({ async witness() { throw error; } }, {
+    mode: 'witnessed', onArtifact() {}, onAttemptComplete: (r) => outcomes.push(r),
+  });
+  await assert.rejects(send('https://api.openai.com/v1/responses', { method: 'POST' }), error);
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].outcome, 'transport_error');
+  assert.equal(outcomes[0].error, error);
+  assert.equal(outcomes[0].httpStatus, undefined);
+  assert.equal(outcomes[0].traceId, undefined);
+});
+
 test('notarized needs a key and witnessed takes none', async () => {
   const client = fakeClient(200, []);
   assert.throws(() => createFetch(client, { mode: 'notarized', onArtifact() {} }));
@@ -187,33 +233,37 @@ test('an artifact failure never fails the model call', async () => {
   const captureFetch = createFetch(client, {
     mode: 'witnessed',
     onArtifact() {},
-    onError: (error) => errors.push(error.message),
+    onAttemptComplete: ({ outcome, error }) => errors.push([outcome, error.message]),
   });
   const response = await captureFetch('https://api.openai.com/v1/responses', { method: 'POST', body: '{}' });
   assert.equal(await response.text(), '{}');
-  assert.deepEqual(errors, ['no receipt']);
+  assert.deepEqual(errors, [['artifact_error', 'no receipt']]);
 
   const failing = createFetch(fakeClient(200, ['{}']), {
     mode: 'witnessed',
     onArtifact() {
       throw new Error('bucket unavailable');
     },
-    onError: (error) => errors.push(error.message),
+    onAttemptComplete: ({ outcome, error }) => errors.push([outcome, error.message]),
   });
   await (await failing('https://api.openai.com/v1/responses', { method: 'POST', body: '{}' })).text();
-  assert.deepEqual(errors, ['no receipt', 'bucket unavailable']);
+  assert.deepEqual(errors, [['artifact_error', 'no receipt'], ['handler_error', 'bucket unavailable']]);
 });
 
 test('cancelling the body releases the response', async () => {
   const client = fakeClient(200, ['a', 'b']);
   const artifacts = [];
-  const captureFetch = createFetch(client, { mode: 'witnessed', onArtifact: (a) => artifacts.push(a) });
+  const outcomes = [];
+  const captureFetch = createFetch(client, {
+    mode: 'witnessed', onArtifact: (a) => artifacts.push(a), onAttemptComplete: (r) => outcomes.push(r.outcome),
+  });
   const response = await captureFetch('https://api.openai.com/v1/responses', { method: 'POST', body: '{}' });
   const reader = response.body.getReader();
   await reader.read();
   await reader.cancel();
   assert.equal(client.closed(), 1);
   assert.deepEqual(artifacts, []);
+  assert.deepEqual(outcomes, ['cancelled']);
 });
 
 test('aborting the signal rejects and releases a late response', async () => {
@@ -229,6 +279,8 @@ test('aborting the signal rejects and releases a late response', async () => {
     body: '{}',
     signal: controller.signal,
   });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(client.sent.length, 1);
   controller.abort();
   await assert.rejects(pending, { name: 'AbortError' });
   arrive();
@@ -308,17 +360,17 @@ test('only a complete SSE sentinel finishes a cancelled body', async () => {
   }
 });
 
-test('a completion artifact failure goes to onError even when its handler throws', async () => {
+test('a completion artifact failure is reported even when its handler throws', async () => {
   const client = fakeClient(200, ['data: [DONE]\n\n', 'tail'], { artifact: new Error('no receipt') });
   const errors = [];
   const response = await createFetch(client, {
     mode: 'witnessed', onArtifact() { assert.fail('unexpected artifact'); },
-    onError(error) { errors.push(error.message); throw new Error('handler failed too'); },
+    onAttemptComplete({ outcome, error }) { errors.push([outcome, error.message]); throw new Error('handler failed too'); },
   })('https://api.openai.com/v1/chat/completions', { method: 'POST' });
   const reader = response.body.getReader();
   await reader.read();
   await reader.cancel();
-  assert.deepEqual(errors, ['no receipt']);
+  assert.deepEqual(errors, [['artifact_error', 'no receipt']]);
   assert.equal(client.artifactsTaken(), 1);
 });
 
