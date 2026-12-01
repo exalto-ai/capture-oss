@@ -61,6 +61,9 @@ pub enum SessionOutcome {
 /// reachable while the cryptographic protocol is running.
 pub trait SessionLifecycle: Send + Sync {
     fn record_authenticated_bytes(&self, bytes: usize) -> Result<()>;
+    fn record_verified_digest(&self, _digest: [u8; 32]) -> Result<()> {
+        Ok(())
+    }
     fn finish(&self, outcome: SessionOutcome, fallback_bytes: usize) -> Result<()>;
 }
 

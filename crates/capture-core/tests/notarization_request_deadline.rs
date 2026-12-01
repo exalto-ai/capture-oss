@@ -34,6 +34,7 @@ async fn idle_notarization_client_releases_its_socket_before_the_session_limit()
                 max_frame_bytes: 1024,
             },
             None,
+            None,
         ),
     )
     .await

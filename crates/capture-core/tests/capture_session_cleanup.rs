@@ -41,6 +41,7 @@ async fn rejected_provider_closes_capture_driver() {
         Arc::new(vec!["api.openai.com".to_owned()]),
         limits(),
         None,
+        None,
     ));
     let mut client_session = Session::new(client.compat());
     let prover = client_session
@@ -99,6 +100,7 @@ async fn capture_driver_stops_on_session_cancellation() {
                 max_witness_bytes: 1024,
                 max_frame_bytes: 1024,
             },
+            None,
             None,
         ),
     )

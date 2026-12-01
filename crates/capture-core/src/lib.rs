@@ -1389,6 +1389,7 @@ pub async fn run_notary_session(
         None,
         Duration::from_secs(30 * 60),
         None,
+        None,
     )
     .await
     .map(|_| ())
@@ -1513,6 +1514,9 @@ type SessionRunResult<T> = std::result::Result<T, NotarySessionFailure>;
 /// Notarization calls it only after the request passes validation.
 pub type AuthenticatedBytesRecorder = Box<dyn FnOnce(usize) -> Result<()> + Send>;
 
+/// Persists the notary-verified encrypted TLS record digest. Never a client claim.
+pub type RecordDigestRecorder = Box<dyn FnOnce([u8; 32]) -> Result<()> + Send>;
+
 /// Runs an admitted session with effective limits already intersected with the
 /// notary process's hard local maxima.
 pub async fn run_notary_session_with_limits_after_prelude(
@@ -1522,6 +1526,7 @@ pub async fn run_notary_session_with_limits_after_prelude(
     allowed_hosts: Arc<Vec<String>>,
     limits: NotarySessionLimits,
     usage_recorder: Option<AuthenticatedBytesRecorder>,
+    digest_recorder: Option<RecordDigestRecorder>,
 ) -> SessionRunResult<NotarySessionResult> {
     let authenticated_transcript_bytes = run_notary_session_with_limits(
         socket,
@@ -1536,6 +1541,7 @@ pub async fn run_notary_session_with_limits_after_prelude(
         limits.expected_transcript_bytes,
         limits.session_timeout,
         usage_recorder,
+        digest_recorder,
     )
     .await?;
     Ok(NotarySessionResult {
@@ -1560,6 +1566,7 @@ async fn run_notary_session_with_limits(
     expected_transcript_bytes: Option<usize>,
     session_timeout: Duration,
     usage_recorder: Option<AuthenticatedBytesRecorder>,
+    digest_recorder: Option<RecordDigestRecorder>,
 ) -> SessionRunResult<usize> {
     validate_notary_frame_limit(max_frame_bytes).map_err(NotarySessionFailure::service)?;
     match mode {
@@ -1583,6 +1590,7 @@ async fn run_notary_session_with_limits(
                 max_total_private_chunk_bytes,
                 max_frame_bytes,
                 usage_recorder,
+                digest_recorder,
             )
             .await
         }
@@ -1596,12 +1604,17 @@ async fn run_notary_session_with_limits(
                 expected_transcript_bytes,
                 session_timeout,
                 usage_recorder,
+                digest_recorder,
             )
             .await
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "capture limits and durable observation callbacks are independent inputs"
+)]
 async fn run_capture_session(
     socket: TcpStream,
     signing_key: Arc<SigningKey>,
@@ -1610,6 +1623,7 @@ async fn run_capture_session(
     max_transcript_bytes: usize,
     max_frame_bytes: usize,
     usage_recorder: Option<AuthenticatedBytesRecorder>,
+    digest_recorder: Option<RecordDigestRecorder>,
 ) -> SessionRunResult<usize> {
     let session = Session::new(socket.compat());
     let (driver, mut handle) = session.split();
@@ -1717,6 +1731,11 @@ async fn run_capture_session(
             "client capture checkpoint does not match notary session state"
         )));
     }
+    if let Some(record_digest) = digest_recorder {
+        record_digest(checkpoint_state.record_digest())
+            .context("persisting verified capture digest")
+            .map_err(NotarySessionFailure::service)?;
+    }
     let receipt = issue_capture_receipt(
         &signing_key,
         server_name,
@@ -1758,6 +1777,7 @@ async fn run_notarization_session(
     expected_transcript_bytes: Option<usize>,
     session_timeout: Duration,
     usage_recorder: Option<AuthenticatedBytesRecorder>,
+    digest_recorder: Option<RecordDigestRecorder>,
 ) -> SessionRunResult<usize> {
     let request_bytes = tokio::time::timeout(
         session_timeout.min(Duration::from_secs(15)),
@@ -1790,6 +1810,11 @@ async fn run_notarization_session(
         .as_str()
         .try_into()
         .map_err(|error| NotarySessionFailure::client(anyhow::Error::new(error)))?;
+    if let Some(record_digest) = digest_recorder {
+        record_digest(request.receipt.record_digest)
+            .context("persisting verified notarization digest")
+            .map_err(NotarySessionFailure::service)?;
+    }
     // Bill only a request that passed every cheap check, but before the
     // expensive proof starts so a crash or disconnect mid-proof stays billed.
     if let Some(record_usage) = usage_recorder {
@@ -2509,10 +2534,13 @@ mod tests {
         NotaryEndpoint,
         tokio::task::JoinHandle<SessionRunResult<NotarySessionResult>>,
         RecordedUsage,
+        Arc<std::sync::Mutex<Vec<[u8; 32]>>>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let recorded = RecordedUsage::default();
+        let digests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_digests = digests.clone();
         let recorder = {
             let recorded = recorded.clone();
             Box::new(move |bytes| {
@@ -2539,6 +2567,10 @@ mod tests {
                     max_frame_bytes: DEFAULT_NOTARY_MAX_FRAME_BYTES,
                 },
                 Some(recorder),
+                Some(Box::new(move |digest| {
+                    observed_digests.lock().unwrap().push(digest);
+                    Ok(())
+                })),
             )
             .await
         });
@@ -2548,7 +2580,7 @@ mod tests {
             NotaryTransport::Tcp,
         )
         .unwrap();
-        (endpoint, server, recorded)
+        (endpoint, server, recorded, digests)
     }
 
     #[tokio::test]
@@ -3714,7 +3746,8 @@ mod tests {
         };
 
         // A request the notary rejects for its resource limits is never billed.
-        let (endpoint, notarizer, recorded) = spawn_recording_notary(signing_key.clone(), 1).await;
+        let (endpoint, notarizer, recorded, digests) =
+            spawn_recording_notary(signing_key.clone(), 1).await;
         within(
             "the request-only client",
             send_request_and_disconnect(endpoint),
@@ -3731,11 +3764,12 @@ mod tests {
                 .contains("exceeds notary resource limits")
         );
         assert!(recorded.lock().unwrap().is_empty());
+        assert!(digests.lock().unwrap().is_empty());
 
         // A validated request is billed before proving, so a client that
         // disconnects instead of proving is still charged once, and the
         // notary ends the abandoned proof as a client failure.
-        let (endpoint, notarizer, recorded) =
+        let (endpoint, notarizer, recorded, digests) =
             spawn_recording_notary(signing_key.clone(), 8 << 20).await;
         within(
             "the request-only client",
@@ -3752,6 +3786,7 @@ mod tests {
             "{failure:#}"
         );
         assert_eq!(*recorded.lock().unwrap(), [expected_usage]);
+        assert_eq!(*digests.lock().unwrap(), [checkpoint.receipt.record_digest]);
 
         // A notary that admits the session, reads the request, and then
         // closes the connection (as when it refuses an oversize proof) must
@@ -3826,7 +3861,8 @@ mod tests {
 
         // A fresh process with the same signing key can notarize the client
         // checkpoint. It has no stored state from the original TLS session.
-        let (endpoint, notarizer, recorded) = spawn_recording_notary(signing_key, 8 << 20).await;
+        let (endpoint, notarizer, recorded, digests) =
+            spawn_recording_notary(signing_key, 8 << 20).await;
         let progress_updates = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record_progress = {
             let progress_updates = progress_updates.clone();
@@ -3852,6 +3888,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.authenticated_transcript_bytes, expected_usage);
         assert_eq!(*recorded.lock().unwrap(), [expected_usage]);
+        assert_eq!(*digests.lock().unwrap(), [checkpoint.receipt.record_digest]);
 
         let progress_updates = progress_updates.lock().unwrap();
         assert_eq!(
