@@ -18,7 +18,7 @@ use crate::{
     normalize::{render_public_trace, verified_inference_from_capture},
     notarize_capture_checkpoint,
     public::NORMALIZER_VERSION,
-    registry::NotaryEndpoint,
+    registry::{NotaryEndpoint, Registry},
     sha256_hex, validate_disclosed_http_redactions, validate_provider_name, validate_trace_id,
     verify_capture_value_with_provider,
     witness::{WitnessReceipt, WitnessedExchange},
@@ -256,6 +256,21 @@ fn verify_witnessed_value(
         String::from_utf8_lossy(&capture.request_disclosed).into_owned(),
         String::from_utf8_lossy(&capture.response).into_owned(),
     ))
+}
+
+/// Resolves the embedded key against the supplied Registry and verifies the same
+/// validated archive. Returns the verified package and the Registry key ID.
+pub fn verify_trace_package_with_registry(
+    bytes: &[u8],
+    registry: &Registry,
+) -> Result<(VerifiedTracePackage, String)> {
+    let archive = read_trace_package_archive(bytes)?;
+    let embedded = trace_manifest_from_archive(&archive)?.notary_public_key()?;
+    let notary = registry
+        .notary(&embedded)
+        .context("no trusted notary key in the Registry signed this package")?;
+    let verified = verify_trace_package_archive(archive, sha256_hex(bytes), &notary.public_key)?;
+    Ok((verified, notary.key_id()))
 }
 
 /// Verifies exact `.llmtrace` bytes without retaining or extracting them.

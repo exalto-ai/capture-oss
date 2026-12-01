@@ -32,8 +32,9 @@ use capture_core::{
     CaptureCheckpoint, CaptureConfig, DEFAULT_MAX_ATTESTABLE_HTTP_BYTES,
     DEFAULT_NOTARY_MAX_FRAME_BYTES, capture_streaming_request,
     notarization::{
-        build_witnessed_trace_package_bytes, notarize_capture_checkpoint_bytes,
-        trace_package_notary_key_bytes, verify_trace_package_bytes,
+        VerifiedTracePackage, build_witnessed_trace_package_bytes,
+        notarize_capture_checkpoint_bytes, verify_trace_package_bytes,
+        verify_trace_package_with_registry,
     },
     registry::{self, Registry},
     vault::Vault,
@@ -166,12 +167,8 @@ impl Notary {
     /// Fully verifies a `.llmtrace` against this notary's keys: for Undertext's
     /// notary, the latest copy of its Registry. It contacts nothing.
     pub fn verify(&self, trace: &[u8]) -> Result<Verification> {
-        let embedded = trace_package_notary_key_bytes(trace)?;
-        let registry = self.registry();
-        let notary = registry
-            .notary(&embedded)
-            .context("no trusted notary key in the Registry signed this Trace")?;
-        verify_with_key(trace, &notary.public_key)
+        let (verified, _) = verify_trace_package_with_registry(trace, &self.registry())?;
+        verification_result(verified)
     }
 
     /// The latest copy of the Registry.
@@ -599,11 +596,13 @@ pub struct Verification {
 
 /// Fully verifies a `.llmtrace` against one hex-encoded notary public key.
 pub fn verify(trace: &[u8], notary_public_key: &str) -> Result<Verification> {
-    verify_with_key(trace, &parse_public_key(notary_public_key)?)
+    verification_result(verify_trace_package_bytes(
+        trace,
+        &parse_public_key(notary_public_key)?,
+    )?)
 }
 
-fn verify_with_key(trace: &[u8], key: &[u8]) -> Result<Verification> {
-    let verified = verify_trace_package_bytes(trace, key)?;
+fn verification_result(verified: VerifiedTracePackage) -> Result<Verification> {
     let manifest = &verified.manifest;
     Ok(Verification {
         trace_id: manifest.trace_id().to_owned(),

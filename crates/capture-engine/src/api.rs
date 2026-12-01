@@ -17,9 +17,9 @@ use axum::{
 };
 use capture_core::{
     archive::{ARCHIVE_CONTENT_TYPE, MAX_ARCHIVE_WIRE_BYTES, read_trace_package_archive},
-    notarization::{trace_package_notary_key_bytes, verify_trace_package_bytes},
+    notarization::{verify_trace_package_bytes, verify_trace_package_with_registry},
     pagination::{CursorScope, Page, PageQuery, PaginationError, decode_cursor, encode_cursor},
-    registry::{Registry, key_id},
+    registry::key_id,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -136,15 +136,6 @@ fn parse_explicit_key(value: &str) -> Result<(Vec<u8>, String)> {
     k256::ecdsa::VerifyingKey::from_sec1_bytes(&key)
         .context("trusted notary key must be a SEC1 secp256k1 key")?;
     Ok((key.clone(), key_id(&key)))
-}
-
-/// The Registry key that signed a trace package, and its ID.
-fn registry_key(registry: &Registry, package: &[u8]) -> Result<(Vec<u8>, String)> {
-    let embedded = trace_package_notary_key_bytes(package)?;
-    let notary = registry
-        .notary(&embedded)
-        .context("no trusted notary key in the Registry signed this package")?;
-    Ok((notary.public_key.clone(), notary.key_id()))
 }
 
 /// The current time in Unix milliseconds.
@@ -487,9 +478,9 @@ pub async fn verify_trace(
         .map_err(|_| ApiError::service_unavailable("registry_not_ready"))?;
     let trust_source = state.trust.trust_source();
     let value = tokio::task::spawn_blocking(move || -> Result<VerificationResult> {
-        let (trusted_key, notary_key_id) = registry_key(&registry, &bytes)?;
+        let (verified, notary_key_id) = verify_trace_package_with_registry(&bytes, &registry)?;
         let trust_source = trust_source.to_owned();
-        let manifest = verify_trace_package_bytes(&bytes, &trusted_key)?.manifest;
+        let manifest = verified.manifest;
         Ok(VerificationResult {
             outcome: VerificationOutcome::Passed,
             trace_id: Some(manifest.trace_id().into()),
@@ -531,15 +522,19 @@ pub async fn verify_uploaded_trace(
     };
     let trust_source = state.trust.trust_source();
     let value = tokio::task::spawn_blocking(move || -> Result<VerificationResult> {
-        let (trusted_key, notary_key_id, trust_source) = if let Some(value) = explicit_key {
+        let (verified, notary_key_id, trust_source) = if let Some(value) = explicit_key {
             let (key, key_id) = parse_explicit_key(&value)?;
-            (key, key_id, "explicit_key".to_owned())
+            (
+                verify_trace_package_bytes(&bytes, &key)?,
+                key_id,
+                "explicit_key".to_owned(),
+            )
         } else {
             let registry = registry.context("the Registry is not loaded")?;
-            let (key, key_id) = registry_key(&registry, &bytes)?;
-            (key, key_id, trust_source.to_owned())
+            let (verified, key_id) = verify_trace_package_with_registry(&bytes, &registry)?;
+            (verified, key_id, trust_source.to_owned())
         };
-        let manifest = verify_trace_package_bytes(&bytes, &trusted_key)?.manifest;
+        let manifest = verified.manifest;
         Ok(VerificationResult {
             outcome: VerificationOutcome::Passed,
             trace_id: Some(manifest.trace_id().into()),

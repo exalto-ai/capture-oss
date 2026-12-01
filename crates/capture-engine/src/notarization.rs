@@ -15,10 +15,10 @@ use async_trait::async_trait;
 use capture_core::{
     CaptureCheckpoint, NotarizationPhase, NotarizationProgress, NotarizationProofProgress,
     NotaryConnectionError,
-    archive::MAX_ARCHIVE_WIRE_BYTES,
+    archive::{MAX_ARCHIVE_WIRE_BYTES, read_trace_package_archive},
     notarization::{
-        notarize_capture_checkpoint_bytes, trace_package_created_at_unix_ms_bytes,
-        trace_package_notary_key_bytes, verify_trace_package_bytes,
+        notarize_capture_checkpoint_bytes, trace_manifest_from_archive,
+        verify_trace_package_archive,
     },
     notary_admission_error, notary_connection_error,
     vault::Vault,
@@ -491,16 +491,21 @@ async fn notarize_operation(
             .await?
             .into_bytes()
             .await?;
-        let (bytes, embedded_key, created_at) = tokio::task::spawn_blocking(move || {
-            let embedded_key = trace_package_notary_key_bytes(&bytes)?;
-            let created_at = trace_package_created_at_unix_ms_bytes(&bytes)?;
-            Ok::<_, anyhow::Error>((bytes, embedded_key, created_at))
+        let (archive, embedded_key, created_at) = tokio::task::spawn_blocking(move || {
+            let archive = read_trace_package_archive(&bytes)?;
+            let manifest = trace_manifest_from_archive(&archive)?;
+            Ok::<_, anyhow::Error>((
+                archive,
+                manifest.notary_public_key()?,
+                manifest.created_at_unix_ms(),
+            ))
         })
         .await
         .context("trace package inspection task failed")??;
         let key = ctx.trust.package_key(embedded_key, created_at).await?;
+        let package_sha256 = existing.sha256.clone();
         let verified_trace_id = tokio::task::spawn_blocking(move || {
-            verify_trace_package_bytes(&bytes, &key)
+            verify_trace_package_archive(archive, package_sha256, &key)
                 .map(|verified| verified.manifest.trace_id().to_owned())
         })
         .await
