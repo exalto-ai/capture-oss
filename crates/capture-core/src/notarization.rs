@@ -1,5 +1,7 @@
 //! Capture checkpoint notarization and offline-verifiable trace packages.
 
+use std::borrow::Cow;
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -217,10 +219,10 @@ pub fn build_witnessed_trace_package_bytes(
 /// Verifies Witnessed source evidence: the receipt signature under the
 /// trusted key, its binding to the exact disclosed bytes, the provider
 /// identity and time, and the redaction contract.
-fn verify_witnessed_value(
-    capture: &TraceEvidence,
+fn verify_witnessed_value<'a>(
+    capture: &'a TraceEvidence,
     trusted_notary_key: &[u8],
-) -> Result<(TraceEvidenceManifest, String, String)> {
+) -> Result<(TraceEvidenceManifest, Cow<'a, str>, Cow<'a, str>)> {
     let manifest = &capture.manifest;
     if manifest.format != WITNESS_EVIDENCE_FORMAT {
         bail!("unsupported witnessed evidence format: {}", manifest.format);
@@ -253,8 +255,8 @@ fn verify_witnessed_value(
     validate_disclosed_http_redactions(&capture.request_disclosed, &capture.response)?;
     Ok((
         manifest.clone(),
-        String::from_utf8_lossy(&capture.request_disclosed).into_owned(),
-        String::from_utf8_lossy(&capture.response).into_owned(),
+        String::from_utf8_lossy(&capture.request_disclosed),
+        String::from_utf8_lossy(&capture.response),
     ))
 }
 
@@ -343,7 +345,9 @@ fn verify_trace_package_archive_with_provider(
     }
     let (source, request, response) = match kind {
         EvidenceKind::Notarized => {
-            verify_capture_value_with_provider(&capture, trusted_notary_key, crypto_provider)?
+            let (source, request, response) =
+                verify_capture_value_with_provider(&capture, trusted_notary_key, crypto_provider)?;
+            (source, Cow::Owned(request), Cow::Owned(response))
         }
         EvidenceKind::Witnessed => verify_witnessed_value(&capture, trusted_notary_key)?,
     };

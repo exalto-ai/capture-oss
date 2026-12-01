@@ -997,6 +997,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn witnessed_trace_keeps_lossy_utf8_normalization() {
+        use crate::notarization::{
+            build_witnessed_trace_package_bytes, verify_trace_package_bytes,
+        };
+
+        let body = b"{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"a\xffb\"}],\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
+        let exchange = run_exchange(vec![SERVER_DOMAIN.to_owned()], 1 << 20, body)
+            .await
+            .unwrap()
+            .exchange
+            .unwrap();
+        let key = trusted_key();
+        let package =
+            build_witnessed_trace_package_bytes(&exchange, "trc-lossy".into(), &key).unwrap();
+        let verified = verify_trace_package_bytes(&package, &key).unwrap();
+        assert!(
+            std::str::from_utf8(&verified.trace)
+                .unwrap()
+                .contains("a\u{fffd}b")
+        );
+    }
+
+    #[tokio::test]
     async fn witnessed_trace_package_verifies_and_names_its_evidence_kind() {
         use crate::{
             archive::{EvidenceKind, read_trace_package_archive},
