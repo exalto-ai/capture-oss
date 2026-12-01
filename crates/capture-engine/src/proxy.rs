@@ -554,9 +554,9 @@ async fn handle_inner(ctx: CaptureContext, request: Request) -> Result<Response>
             || ctx.admission.capture(),
         )
         .await?;
-    let streaming = wants_stream(&parts.headers, &input);
     let request_metadata =
         request_preview_metadata(provider, &input, ctx.settings.prompt_preview_chars);
+    let streaming = accepts_event_stream(&parts.headers) || request_metadata.stream;
     tracing::info!(
         provider = host,
         request_body_bytes = input.len(),
@@ -856,9 +856,9 @@ async fn witnessed_provider_request(
             admission.max_attestable_http_bytes
         );
     }
-    let streaming = wants_stream(request_headers, &input);
     let request_metadata =
         request_preview_metadata(provider, &input, ctx.settings.prompt_preview_chars);
+    let streaming = accepts_event_stream(request_headers) || request_metadata.stream;
     tracing::info!(
         provider = host,
         request_body_bytes = input.len(),
@@ -1286,6 +1286,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 #[derive(Default)]
 struct RequestPreviewMetadata {
+    stream: bool,
     requested_model: Option<String>,
     prompt_preview: String,
     prompt_preview_truncated: bool,
@@ -1334,6 +1335,7 @@ fn request_preview_metadata(
     }
     let preview = preview.finish();
     RequestPreviewMetadata {
+        stream: value.get("stream").and_then(serde_json::Value::as_bool) == Some(true),
         requested_model,
         prompt_preview: preview.text,
         prompt_preview_truncated: preview.truncated,
@@ -1391,19 +1393,20 @@ impl StreamingOutputPreview {
 
     fn push(&mut self, bytes: &[u8]) {
         self.response_bytes = self.response_bytes.saturating_add(bytes.len());
-        self.pending.extend_from_slice(bytes);
-        while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line = self.pending.drain(..=newline).collect::<Vec<_>>();
-            let line = line.strip_suffix(b"\n").unwrap_or(&line);
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let Some(data) = line.strip_prefix(b"data:") else {
-                continue;
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let Some(line) = part.strip_suffix(b"\n") else {
+                self.pending.extend_from_slice(part);
+                break;
             };
-            let data = trim_ascii(data);
-            if data == b"[DONE]" {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) {
+            let event = if self.pending.is_empty() {
+                parse_sse_data(line)
+            } else {
+                self.pending.extend_from_slice(line);
+                let event = parse_sse_data(&self.pending);
+                self.pending.clear();
+                event
+            };
+            if let Some(value) = event {
                 if self.response_model.is_none() {
                     self.response_model = response_model_from_stream_event(&value);
                 }
@@ -1412,10 +1415,9 @@ impl StreamingOutputPreview {
         }
     }
 
-    fn finish(mut self) -> StreamingResponseMetadata {
+    fn finish(self) -> StreamingResponseMetadata {
         // Some providers send a final JSON body rather than SSE. It is safe to
         // ignore an incomplete event rather than index raw bytes.
-        self.pending.clear();
         let preview = self.preview.finish();
         StreamingResponseMetadata {
             text: preview.text,
@@ -1423,6 +1425,14 @@ impl StreamingOutputPreview {
             response_model: self.response_model,
         }
     }
+}
+
+fn parse_sse_data(line: &[u8]) -> Option<serde_json::Value> {
+    let data = trim_ascii(line.strip_prefix(b"data:")?);
+    if data == b"[DONE]" {
+        return None;
+    }
+    serde_json::from_slice(data).ok()
 }
 
 fn response_model_from_stream_event(value: &serde_json::Value) -> Option<String> {
@@ -1617,15 +1627,11 @@ fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn wants_stream(headers: &HeaderMap, input: &[u8]) -> bool {
+fn accepts_event_stream(headers: &HeaderMap) -> bool {
     headers
         .get(http::header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("text/event-stream"))
-        || serde_json::from_slice::<serde_json::Value>(input)
-            .ok()
-            .and_then(|json| json.get("stream").and_then(serde_json::Value::as_bool))
-            .unwrap_or(false)
 }
 
 /// Returns headers that remain meaningful after the proxy opens a fresh HTTP
@@ -1842,9 +1848,10 @@ mod tests {
             http::header::ACCEPT,
             HeaderValue::from_static("text/event-stream"),
         );
-        assert!(wants_stream(&headers, b"{}"));
-        assert!(wants_stream(&HeaderMap::new(), br#"{"stream":true}"#));
-        assert!(!wants_stream(&HeaderMap::new(), br#"{"stream":false}"#));
+        assert!(accepts_event_stream(&headers));
+        assert!(!accepts_event_stream(&HeaderMap::new()));
+        assert!(request_preview_metadata(Provider::Openai, br#"{"stream":true}"#, 0).stream);
+        assert!(!request_preview_metadata(Provider::Openai, br#"{"stream":false}"#, 0).stream);
     }
 
     #[tokio::test]
@@ -2207,11 +2214,11 @@ mod tests {
         let mut preview = StreamingOutputPreview::new(Provider::Openai, 1_000);
         let first = br#"data: {"model":"gpt-5","choices":[{"delta":{"content":"Price"}}]}"#;
         let second = br#"data: {"choices":[{"delta":{"content":"d"}}]}"#;
-        preview.push(first);
-        preview.push(b"\n\n");
-        preview.push(second);
-        preview.push(b"\n\n");
-        assert_eq!(preview.response_bytes, first.len() + second.len() + 4);
+        let wire = [first.as_slice(), b"\r\n\n", second, b"\n\ndata: [DONE]\n"].concat();
+        for chunk in wire.chunks(7) {
+            preview.push(chunk);
+        }
+        assert_eq!(preview.response_bytes, wire.len());
         let preview = preview.finish();
         assert_eq!(preview.text, "Priced");
         assert_eq!(preview.response_model.as_deref(), Some("gpt-5"));
