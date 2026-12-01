@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import json
 import unittest
+from types import SimpleNamespace
 
 import httpx2
 
@@ -66,8 +67,11 @@ class NativeTest(unittest.TestCase):
             undertext_capture.verify(b"not a trace", NOTARY_KEY)
 
 
+ARTIFACT = SimpleNamespace(kind="trace", trace_id="trc-1")
+
+
 class FakeResponse:
-    def __init__(self, status, chunks, artifact="artifact", content_type=b"text/event-stream"):
+    def __init__(self, status, chunks, artifact=ARTIFACT, content_type=b"text/event-stream"):
         self.status = status
         self.trace_id = "trc-1"
         self.headers = [(b"content-type", content_type)]
@@ -124,7 +128,7 @@ class TransportTest(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b"data: 1\n\ndata: 2\n\n")
-        self.assertEqual(artifacts, ["artifact"])
+        self.assertEqual(artifacts, [ARTIFACT])
         kind, method, url, headers, body = fake.sent
         self.assertEqual((kind, method, url, body), ("witness", "POST", "https://api.anthropic.com/v1/messages", b'{"stream":true}'))
         self.assertEqual(headers[b"x-api-key"], b"secret")
@@ -138,6 +142,36 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(response.status_code, 429)
         self.assertEqual(artifacts, [])
         self.assertEqual(fake.response.artifacts_taken, 0)
+
+    def test_async_fallback_reports_each_attempt_in_its_original_context(self):
+        outcomes = []
+
+        async def record(result):
+            await asyncio.sleep(0)
+            outcomes.append(result)
+
+        async def run():
+            fake = FakeClient(FakeResponse(429, [b"rate limited"]))
+            transport = AsyncCaptureTransport(
+                fake, mode="witnessed", on_artifact=lambda _: None, on_attempt_complete=record
+            )
+            url = "https://api.openai.com/v1/responses"
+            async with httpx2.AsyncClient(transport=transport) as http:
+                with capture_context(request_id="r42"):
+                    async with http.stream("POST", url):
+                        self.assertEqual(len(outcomes), 1)
+                    fake.response = FakeResponse(200, [b"ok"])
+                    response = await http.send(http.build_request("POST", url), stream=True)
+                await response.aread()
+                await response.aclose()
+
+        asyncio.run(run())
+        self.assertEqual(
+            [(r.context["request_id"], r.http_status, r.outcome) for r in outcomes],
+            [("r42", 429, "provider_error"), ("r42", 200, "artifact_accepted")],
+        )
+        self.assertNotEqual(outcomes[0].attempt_id, outcomes[1].attempt_id)
+        self.assertEqual((outcomes[1].trace_id, outcomes[1].artifact_kind), ("trc-1", "trace"))
 
     def test_notarized_needs_a_key_and_witnessed_takes_none(self):
         fake = FakeClient(FakeResponse(200, []))
@@ -157,21 +191,21 @@ class TransportTest(unittest.TestCase):
         # Anthropic clients send the request again.
         fake = FakeClient(FakeResponse(200, [b"{}"], artifact=CaptureError("no receipt")))
         errors = []
-        transport = CaptureTransport(fake, mode="witnessed", on_artifact=print, on_error=errors.append)
+        transport = CaptureTransport(fake, mode="witnessed", on_artifact=print, on_attempt_complete=errors.append)
         with httpx2.Client(transport=transport) as http:
             response = http.post("https://api.openai.com/v1/responses", content=b"{}")
         self.assertEqual(response.content, b"{}")
-        self.assertEqual([str(error) for error in errors], ["no receipt"])
+        self.assertEqual([(r.outcome, str(r.error)) for r in errors], [("artifact_error", "no receipt")])
 
         def fail(_):
             raise OSError("bucket unavailable")
 
         fake = FakeClient(FakeResponse(200, [b"{}"]))
         errors = []
-        transport = CaptureTransport(fake, mode="witnessed", on_artifact=fail, on_error=errors.append)
+        transport = CaptureTransport(fake, mode="witnessed", on_artifact=fail, on_attempt_complete=errors.append)
         with httpx2.Client(transport=transport) as http:
             self.assertEqual(http.post("https://api.openai.com/v1/responses", content=b"{}").status_code, 200)
-        self.assertEqual([str(error) for error in errors], ["bucket unavailable"])
+        self.assertEqual([(r.outcome, str(r.error)) for r in errors], [("handler_error", "bucket unavailable")])
 
     def test_a_request_should_capture_declines_goes_to_forward_unrecorded(self):
         fake = FakeClient(FakeResponse(200, [b"{}"]))
@@ -194,7 +228,7 @@ class TransportTest(unittest.TestCase):
             http.post("https://api.openai.com/v1/responses", content=b"{}")
         self.assertEqual(forwarded, [("GET", "/v1/models")])
         self.assertEqual(fake.sent[:3], ("witness", "POST", "https://api.openai.com/v1/responses"))
-        self.assertEqual(artifacts, ["artifact"])
+        self.assertEqual(artifacts, [ARTIFACT])
 
     def test_the_async_transport_forwards_what_should_capture_declines(self):
         fake = FakeClient(FakeResponse(200, [b"{}"]))
@@ -248,21 +282,43 @@ class TransportTest(unittest.TestCase):
 
     def test_the_read_timeout_bounds_each_wait(self):
         fake = FakeClient(FakeResponse(200, [b"a", TIMEOUT]))
-        transport = CaptureTransport(fake, mode="witnessed", on_artifact=print)
+        outcomes = []
+        transport = CaptureTransport(fake, mode="witnessed", on_artifact=print, on_attempt_complete=outcomes.append)
         with httpx2.Client(transport=transport, timeout=httpx2.Timeout(5.0, read=7.0)) as http:
             with self.assertRaises(httpx2.ReadTimeout):
                 http.post("https://api.openai.com/v1/responses", content=b"{}")
+        self.assertEqual([r.outcome for r in outcomes], ["transport_error"])
         self.assertEqual(fake.response.timeouts, [7.0, 7.0])
 
     def test_closing_a_stream_early_releases_the_response(self):
         fake = FakeClient(FakeResponse(200, [b"a", b"b"]))
         artifacts = []
-        transport = CaptureTransport(fake, mode="witnessed", on_artifact=artifacts.append)
+        outcomes = []
+        transport = CaptureTransport(fake, mode="witnessed", on_artifact=artifacts.append, on_attempt_complete=outcomes.append)
         with httpx2.Client(transport=transport) as http:
             with http.stream("POST", "https://api.openai.com/v1/responses", content=b"{}") as response:
                 next(response.iter_raw())
         self.assertTrue(fake.response.closed)
         self.assertEqual(artifacts, [])
+        self.assertEqual([r.outcome for r in outcomes], ["cancelled"])
+
+    def test_sync_transport_reports_an_unawaited_artifact_handler(self):
+        async def save(artifact):
+            pass
+
+        fake = FakeClient(FakeResponse(200, [b"ok"]))
+        with self.assertRaisesRegex(TypeError, "AsyncCaptureTransport"):
+            CaptureTransport(fake, mode="witnessed", on_artifact=save)
+
+        outcomes = []
+        transport = CaptureTransport(
+            fake, mode="witnessed", on_artifact=lambda artifact: save(artifact),
+            on_attempt_complete=outcomes.append,
+        )
+        with httpx2.Client(transport=transport) as http:
+            self.assertEqual(http.post("https://api.openai.com/v1/responses").content, b"ok")
+        self.assertEqual([result.outcome for result in outcomes], ["handler_error"])
+        self.assertIn("AsyncCaptureTransport", str(outcomes[0].error))
 
     def test_the_async_transport_awaits_a_coroutine_callback(self):
         fake = FakeClient(FakeResponse(200, [b"a", b"b"]))
@@ -278,7 +334,7 @@ class TransportTest(unittest.TestCase):
                 return response.content
 
         self.assertEqual(asyncio.run(run()), b"ab")
-        self.assertEqual(artifacts, ["artifact"])
+        self.assertEqual(artifacts, [ARTIFACT])
 
 
 
@@ -318,7 +374,7 @@ class ProviderClientTest(unittest.TestCase):
         )
         self.assertEqual(message.content[0].text, "hello")
         self.assertEqual(fake.sent[2], "https://api.anthropic.com/v1/messages")
-        self.assertEqual(artifacts, ["artifact"])
+        self.assertEqual(artifacts, [ARTIFACT])
 
     def test_openai_sends_through_the_transport(self):
         from openai import OpenAI
@@ -348,7 +404,7 @@ class ProviderClientTest(unittest.TestCase):
         )
         self.assertEqual(completion.choices[0].message.content, "hello")
         self.assertEqual(fake.sent[2], "https://api.openai.com/v1/chat/completions")
-        self.assertEqual(artifacts, ["artifact"])
+        self.assertEqual(artifacts, [ARTIFACT])
 
 
 @unittest.skipUnless(importlib.util.find_spec("openai"), "install openai to test its streaming client")
@@ -381,7 +437,7 @@ class StreamingCompletionTest(unittest.TestCase):
                                     with api.chat.completions.create(model="test", messages=[], stream=True) as stream:
                                         text = "".join(chunk.choices[0].delta.content or "" for chunk in stream)
                             self.assertEqual(text, "hello")
-                            self.assertEqual(artifacts, ["artifact"])
+                            self.assertEqual(artifacts, [ARTIFACT])
                             self.assertEqual(fake.response.artifacts_taken, 1)
                             self.assertEqual(fake.response._chunks, [])
                             self.assertTrue(fake.response.closed)
@@ -403,7 +459,7 @@ class StreamingCompletionTest(unittest.TestCase):
                 async with await api.chat.completions.create(model="test", messages=[], stream=True) as stream:
                     text = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
             self.assertEqual(text, "hello")
-            self.assertEqual(artifacts, ["artifact"])
+            self.assertEqual(artifacts, [ARTIFACT])
             self.assertEqual(fake.response.artifacts_taken, 1)
 
         asyncio.run(run())
@@ -433,7 +489,7 @@ class StreamingCompletionTest(unittest.TestCase):
             def failed_error_handler(error):
                 errors.append(error)
                 raise RuntimeError("handler failed too")
-            transport = CaptureTransport(fake, mode="witnessed", on_artifact=lambda _: None, on_error=failed_error_handler)
+            transport = CaptureTransport(fake, mode="witnessed", on_artifact=lambda _: None, on_attempt_complete=failed_error_handler)
             with httpx2.Client(transport=transport, timeout=7) as http:
                 with http.stream("POST", "https://api.openai.com/v1/chat/completions") as response:
                     next(response.iter_bytes())

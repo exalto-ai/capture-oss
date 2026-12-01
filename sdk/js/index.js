@@ -2,6 +2,7 @@
 
 const { AsyncLocalStorage } = require('node:async_hooks');
 
+const { randomUUID } = require('node:crypto');
 const native = require('./binding.js');
 
 const SEALABLE = (status) => status >= 200 && status < 300;
@@ -48,8 +49,10 @@ function captureContext(fields, fn) {
   return contextStorage.run({ ...contextStorage.getStore(), ...fields }, fn);
 }
 
-function logError(error) {
-  console.error('Undertext Capture produced no artifact for a provider response:', error?.message ?? error);
+function logAttempt({ outcome, attemptId }) {
+  if (outcome === 'artifact_error' || outcome === 'handler_error') {
+    console.error('Undertext Capture attempt', attemptId, outcome);
+  }
 }
 
 /** Settles with `promise`, or rejects when `signal` aborts first; a late result is passed to `onLate`. */
@@ -119,8 +122,8 @@ function sseCompletion(headers) {
  * finishes collecting its artifact; closing earlier cancels it.
  *
  * The provider has already answered by the time an artifact is ready, so a
- * failure to produce or keep one never fails the model call. It goes to
- * `onError`, which logs it by default. Aborting the request's signal, or
+ * failure to produce or keep one never fails the model call.
+ * `onAttemptComplete` receives the local outcome of each observed capture attempt. Aborting the request's signal, or
  * cancelling its body, releases the provider connection and notary session.
  *
  * `shouldCapture` picks which requests to capture. A request it declines goes
@@ -130,7 +133,10 @@ function sseCompletion(headers) {
  * unrecorded.
  */
 function createFetch(client, options) {
-  const { mode, key, onArtifact, onError = logError, shouldCapture, forward = globalThis.fetch } = options ?? {};
+  if (options && Object.hasOwn(options, 'onError')) {
+    throw new TypeError('onError was replaced by onAttemptComplete, which receives an attempt result');
+  }
+  const { mode, key, onArtifact, onAttemptComplete = logAttempt, shouldCapture, forward = globalThis.fetch } = options ?? {};
   if (mode === 'witnessed') {
     if (key !== undefined) throw new TypeError('Witnessed capture produces a Sealed trace and takes no key');
   } else if (mode === 'notarized') {
@@ -139,7 +145,7 @@ function createFetch(client, options) {
     throw new TypeError('mode must be "witnessed" or "notarized"');
   }
   if (typeof onArtifact !== 'function') throw new TypeError('onArtifact must be a function');
-  if (typeof onError !== 'function') throw new TypeError('onError must be a function');
+  if (typeof onAttemptComplete !== 'function') throw new TypeError('onAttemptComplete must be a function');
   if (shouldCapture !== undefined && typeof shouldCapture !== 'function') {
     throw new TypeError('shouldCapture must be a function');
   }
@@ -149,16 +155,40 @@ function createFetch(client, options) {
     const context = { ...contextStorage.getStore() };
     const request = new Request(input, init);
     const { signal } = request;
-    signal.throwIfAborted();
-    if (shouldCapture && !shouldCapture(request)) return forward(request);
-    const call = {
-      method: request.method,
-      url: request.url,
-      headers: [...request.headers],
-      body: Buffer.from(await request.arrayBuffer()),
-    };
-    const pending = mode === 'witnessed' ? client.witness(call) : client.capture(call, key);
-    const response = await abortable(pending, signal, (late) => late.close().catch(() => {}));
+    if (shouldCapture && !shouldCapture(request)) {
+      signal.throwIfAborted();
+      return forward(request);
+    }
+    const attemptId = randomUUID();
+    let response;
+    let reported = false;
+    async function report(outcome, details = {}) {
+      if (reported) return;
+      reported = true;
+      try {
+        await onAttemptComplete({
+          attemptId, context, outcome, httpStatus: response?.status, traceId: response?.traceId, ...details,
+        });
+      } catch {
+        console.error('Undertext Capture completion callback failed for attempt', attemptId);
+      }
+    }
+
+    try {
+      signal.throwIfAborted();
+      const call = {
+        method: request.method,
+        url: request.url,
+        headers: [...request.headers],
+        body: Buffer.from(await request.arrayBuffer()),
+      };
+      signal.throwIfAborted();
+      const pending = mode === 'witnessed' ? client.witness(call) : client.capture(call, key);
+      response = await abortable(pending, signal, (late) => late.close().catch(() => {}));
+    } catch (error) {
+      await report(signal.aborted ? 'cancelled' : 'transport_error', { error });
+      throw error;
+    }
 
     let open = true;
     const release = () => {
@@ -166,29 +196,47 @@ function createFetch(client, options) {
       open = false;
       response.close().catch(() => {});
     };
-    if (NULL_BODY_STATUSES.has(response.status)) {
-      release();
-      return new Response(null, { status: response.status, headers: response.headers });
-    }
+    if (!SEALABLE(response.status)) await report('provider_error');
     const completion = sseCompletion(response.headers);
     let finishing;
-    const finish = () => finishing ??= (async () => {
-      if (!SEALABLE(response.status)) return;
+    async function deliverArtifact() {
+      if (reported) return;
+      let artifact;
       try {
-        await onArtifact({ ...(await response.artifact()), context });
+        artifact = await response.artifact();
       } catch (error) {
-        try { await onError(error); } catch { /* Never retry a paid model call. */ }
+        await report('artifact_error', { error });
+        return;
       }
-    })();
+      try {
+        await onArtifact({ ...artifact, context: { ...context } });
+      } catch (error) {
+        await report('handler_error', { error, artifactKind: artifact.kind });
+        return;
+      }
+      await report('artifact_accepted', { artifactKind: artifact.kind });
+    }
+    const finish = () => finishing ??= deliverArtifact();
+    if (NULL_BODY_STATUSES.has(response.status)) {
+      try {
+        await finish();
+        return new Response(null, { status: response.status, headers: response.headers });
+      } finally {
+        release();
+      }
+    }
     let cancelled = false;
     let onAbort;
     const body = new ReadableStream({
       start(controller) {
         onAbort = () => {
+          cancelled = true;
           controller.error(signal.reason);
           release();
+          if (!finishing) void report('cancelled', { error: signal.reason });
         };
-        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
       },
       async pull(controller) {
         try {
@@ -206,17 +254,25 @@ function createFetch(client, options) {
           controller.close();
         } catch (error) {
           signal.removeEventListener('abort', onAbort);
-          if (!cancelled) controller.error(error);
           release();
+          if (!cancelled) {
+            controller.error(error);
+            await report('transport_error', { error });
+          }
         }
       },
       async cancel() {
         cancelled = true;
         signal.removeEventListener('abort', onAbort);
+        if (!completion.done && !finishing) {
+          release();
+          await report('cancelled');
+          return;
+        }
         try {
           // OpenAI cancels at [DONE] without requiring HTTP EOF. Finish that
           // completed exchange; a genuine early cancellation still releases it.
-          if (completion.done) await finish();
+          await finish();
         } finally {
           release();
         }

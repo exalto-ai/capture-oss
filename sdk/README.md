@@ -129,8 +129,37 @@ let (body, artifact) = response.finish().await?;
 The artifact arrives once the response body has been read to the end. A
 provider error response reaches your code unchanged but produces no artifact.
 A failure to produce or keep an artifact never fails the model call, which a
-client would retry as a new, paid request: the Python transports and
-`createFetch` pass it to `on_error` / `onError`, which logs it by default.
+client would retry as a new, paid request: the adapters report that failure separately.
+
+### Observe an attempt (source SDK)
+
+Pass `on_attempt_complete` to either Python transport or `onAttemptComplete`
+to Node's `createFetch`. It replaces the error-only callback in version
+`0.0.1`. Each selected HTTP attempt gets a fresh attempt ID, including retries
+inside the provider client. In Python, use `AsyncCaptureTransport` for callbacks
+that return awaitables. Requests declined by the capture predicate are
+forwarded without an attempt record.
+
+| Outcome | When it is reported |
+| --- | --- |
+| `provider_error` | A non-2xx status arrives, even if the caller never reads the body. |
+| `transport_error` | Sending the request or reading the response failed. The original error still reaches the caller. |
+| `cancelled` | The adapter observes cancellation before it collects the artifact. |
+| `artifact_error` | The adapter failed to collect evidence for a completed exchange. |
+| `handler_error` | The application’s artifact handler raised or rejected. |
+| `artifact_accepted` | The artifact handler returned successfully, including any awaited storage operation. |
+
+The callback receives `attempt_id`, the request’s local `context`, and
+`outcome`, plus `http_status` and `trace_id` once a response exists,
+`artifact_kind` once an artifact exists, and the original `error` when
+available. Node uses camelCase field names. For example, group results by an
+application request ID in `context` and distinguish retries by `attempt_id`.
+
+These are unsigned local observations. A Trace ID alone does not establish that
+evidence was saved. The callback runs once when the evidence outcome becomes
+known. An abandoned stream or a process exit can leave the outcome unknown.
+The default handler logs artifact and handler failures by attempt ID. A failing
+completion callback is logged without retrying the provider call.
 
 The failures a caller can act on carry a code: `not_capturable`,
 `allowance_exhausted`, `unauthorized` or `unavailable`. Python raises a
