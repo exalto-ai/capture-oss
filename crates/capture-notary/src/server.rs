@@ -858,6 +858,10 @@ async fn handle_connection(task: ConnectionTask) {
             Box::new(move |bytes| lifecycle.record_authenticated_bytes(bytes))
                 as AuthenticatedBytesRecorder
         });
+    let digest_recorder = lifecycle.as_ref().map(Arc::clone).map(|lifecycle| {
+        Box::new(move |digest| lifecycle.record_verified_digest(digest))
+            as capture_core::RecordDigestRecorder
+    });
     let session = run_notary_session_with_limits_after_prelude(
         stream,
         mode,
@@ -865,6 +869,7 @@ async fn handle_connection(task: ConnectionTask) {
         allowed_hosts,
         limits,
         usage_recorder,
+        digest_recorder,
     );
     let session = async {
         session.await.map_err(|error| {
