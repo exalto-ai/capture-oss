@@ -622,7 +622,7 @@ async fn handle_inner(ctx: CaptureContext, request: Request) -> Result<Response>
         );
         let status = upstream.status;
         let headers = upstream.headers.clone();
-        let trace_ctx = ctx.clone();
+        let vault = ctx.vault.clone();
         let trace_id_for_task = trace_id.clone();
         let response_preview_limit = ctx.settings.output_preview_chars;
         let (body_sender, body_receiver) = tokio::sync::mpsc::channel(32);
@@ -661,66 +661,23 @@ async fn handle_inner(ctx: CaptureContext, request: Request) -> Result<Response>
             drop(body_sender);
             match checkpoint.await {
                 Ok(Ok(checkpoint)) => {
-                    let response_bytes = match u64::try_from(output_preview.response_bytes) {
-                        Ok(response_bytes) => response_bytes,
-                        Err(_) => {
-                            let _ = capture_entry.fail("response_size_overflow").await;
-                            tracing::warn!(trace_id = %trace_id_for_task, "provider response size does not fit durable metadata");
-                            return;
-                        }
+                    let facts = ResponseCompletion {
+                        created_at_unix_ms,
+                        started,
+                        http_status: status.as_u16(),
+                        response_bytes: output_preview.response_bytes,
+                        preview: output_preview.finish(),
                     };
-                    let preview = output_preview.finish();
-                    let encrypted = match encrypt_checkpoint(
-                        checkpoint,
-                        trace_ctx.vault.clone(),
+                    if let Err(error) = finish_notarized_capture(
+                        capture_entry.as_ref(),
+                        vault,
                         &trace_id_for_task,
+                        checkpoint,
+                        facts,
                     )
                     .await
                     {
-                        Ok(encrypted) => encrypted,
-                        Err(error) => {
-                            let _ = capture_entry.fail("checkpoint_store_error").await;
-                            tracing::warn!(%error, "could not encrypt streaming capture checkpoint");
-                            return;
-                        }
-                    };
-                    let (expected_artifact_size_bytes, expected_artifact_sha256) =
-                        artifact_expectation(&encrypted);
-                    let completion = CaptureCompletion {
-                        trace_id: trace_id_for_task.clone(),
-                        completed_at_unix_ms: current_unix_ms().unwrap_or(created_at_unix_ms),
-                        duration_ms: elapsed_ms(started),
-                        http_status: status.as_u16(),
-                        response_bytes,
-                        response_model: preview.response_model,
-                        output_preview: preview.text,
-                        output_preview_truncated: preview.truncated,
-                        expected_artifact_size_bytes,
-                        expected_artifact_sha256,
-                        evidence_kind: EvidenceKind::Notarized,
-                    };
-                    if let Err(error) = capture_entry.prepare(completion.clone()).await {
-                        let _ = capture_entry.fail("metadata_prepare_error").await;
-                        tracing::warn!(trace_id = %trace_id_for_task, %error, "could not stage streaming capture completion");
-                        return;
-                    }
-                    match store_checkpoint(capture_entry.as_ref(), &trace_id_for_task, encrypted)
-                        .await
-                    {
-                        Ok(artifact) => {
-                            if capture_entry.complete(completion, artifact).await.is_err() {
-                                tracing::warn!(trace_id = %trace_id_for_task, "could not index streaming capture checkpoint");
-                            }
-                            tracing::info!(trace_id = %trace_id_for_task, provider = provider.host(), elapsed_ms = started.elapsed().as_millis(), "wrote streaming capture checkpoint")
-                        }
-                        Err(error) => {
-                            let failure_code =
-                                artifact_failure_code(&error).unwrap_or("checkpoint_store_error");
-                            if !recoverable_artifact_commit_failure(failure_code) {
-                                let _ = capture_entry.fail(failure_code).await;
-                            }
-                            tracing::warn!(%error, "could not save streaming capture checkpoint")
-                        }
+                        tracing::warn!(trace_id = %trace_id_for_task, %error, "could not save streaming capture checkpoint");
                     }
                 }
                 Ok(Err(error)) => {
@@ -767,49 +724,21 @@ async fn handle_inner(ctx: CaptureContext, request: Request) -> Result<Response>
             return Err(error).context("capture checkpoint task exited");
         }
     };
-    let response_metadata =
-        response_preview_metadata(provider, &body, ctx.settings.output_preview_chars);
-    let encrypted = match encrypt_checkpoint(checkpoint, ctx.vault.clone(), &trace_id).await {
-        Ok(encrypted) => encrypted,
-        Err(error) => {
-            let _ = capture_entry.fail("checkpoint_store_error").await;
-            return Err(error);
-        }
-    };
-    let (expected_artifact_size_bytes, expected_artifact_sha256) = artifact_expectation(&encrypted);
-    let completion = CaptureCompletion {
-        trace_id: trace_id.clone(),
-        completed_at_unix_ms: current_unix_ms().unwrap_or(created_at_unix_ms),
-        duration_ms: elapsed_ms(started),
+    let facts = ResponseCompletion {
+        created_at_unix_ms,
+        started,
         http_status: status.as_u16(),
-        response_bytes: u64::try_from(body.len())?,
-        response_model: response_metadata.response_model,
-        output_preview: response_metadata.output_preview,
-        output_preview_truncated: response_metadata.output_preview_truncated,
-        expected_artifact_size_bytes,
-        expected_artifact_sha256,
-        evidence_kind: EvidenceKind::Notarized,
+        response_bytes: body.len(),
+        preview: response_preview_metadata(provider, &body, ctx.settings.output_preview_chars),
     };
-    if let Err(error) = capture_entry.prepare(completion.clone()).await {
-        let _ = capture_entry.fail("metadata_prepare_error").await;
-        tracing::warn!(trace_id = %trace_id, %error, "could not stage capture completion");
-    } else {
-        let artifact = match store_checkpoint(capture_entry.as_ref(), &trace_id, encrypted).await {
-            Ok(artifact) => artifact,
-            Err(error) => {
-                let failure_code =
-                    artifact_failure_code(&error).unwrap_or("checkpoint_store_error");
-                if !recoverable_artifact_commit_failure(failure_code) {
-                    let _ = capture_entry.fail(failure_code).await;
-                }
-                return Err(error);
-            }
-        };
-        if capture_entry.complete(completion, artifact).await.is_err() {
-            tracing::warn!(trace_id = %trace_id, "could not index capture checkpoint");
-        }
-    }
-    tracing::info!(trace_id = %trace_id, provider = host, "wrote capture checkpoint");
+    finish_notarized_capture(
+        capture_entry.as_ref(),
+        ctx.vault.clone(),
+        &trace_id,
+        checkpoint,
+        facts,
+    )
+    .await?;
 
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
@@ -946,12 +875,7 @@ async fn witnessed_provider_request(
             buffered.len()
         };
         let preview = if streaming {
-            let preview = streaming_preview.finish();
-            ResponsePreviewMetadata {
-                response_model: preview.response_model,
-                output_preview: preview.text,
-                output_preview_truncated: preview.truncated,
-            }
+            streaming_preview.finish()
         } else {
             response_preview_metadata(provider, &buffered, preview_chars)
         };
@@ -964,7 +888,7 @@ async fn witnessed_provider_request(
             capture_entry.as_ref(),
             &task_trace_id,
             exchange,
-            WitnessedCompletion {
+            ResponseCompletion {
                 created_at_unix_ms,
                 started,
                 http_status: status.as_u16(),
@@ -984,8 +908,8 @@ async fn witnessed_provider_request(
     Ok(response)
 }
 
-/// Response facts recorded with a Witnessed trace once its stream ends.
-struct WitnessedCompletion {
+/// Response facts recorded after the provider body ends.
+struct ResponseCompletion {
     created_at_unix_ms: u64,
     started: Instant,
     http_status: u16,
@@ -1001,7 +925,7 @@ async fn seal_witnessed_capture(
     capture_entry: &dyn CaptureEntry,
     trace_id: &str,
     exchange: Result<capture_core::witness::WitnessedExchange>,
-    facts: WitnessedCompletion,
+    facts: ResponseCompletion,
 ) {
     let fail = |code: &'static str| async move {
         let _ = capture_entry.fail(code).await;
@@ -1210,6 +1134,64 @@ where
     ))
 }
 
+/// A provider response can still be delivered after a metadata failure.
+async fn finish_notarized_capture(
+    entry: &dyn CaptureEntry,
+    vault: Arc<Vault>,
+    trace_id: &str,
+    checkpoint: CaptureCheckpoint,
+    facts: ResponseCompletion,
+) -> Result<()> {
+    let response_bytes = match u64::try_from(facts.response_bytes) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = entry.fail("response_size_overflow").await;
+            return Err(error.into());
+        }
+    };
+    let encrypted = match encrypt_checkpoint(checkpoint, vault, trace_id).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = entry.fail("checkpoint_store_error").await;
+            return Err(error);
+        }
+    };
+    let (expected_artifact_size_bytes, expected_artifact_sha256) = artifact_expectation(&encrypted);
+    let completion = CaptureCompletion {
+        trace_id: trace_id.to_owned(),
+        completed_at_unix_ms: current_unix_ms().unwrap_or(facts.created_at_unix_ms),
+        duration_ms: elapsed_ms(facts.started),
+        http_status: facts.http_status,
+        response_bytes,
+        response_model: facts.preview.response_model,
+        output_preview: facts.preview.output_preview,
+        output_preview_truncated: facts.preview.output_preview_truncated,
+        expected_artifact_size_bytes,
+        expected_artifact_sha256,
+        evidence_kind: EvidenceKind::Notarized,
+    };
+    if let Err(error) = entry.prepare(completion.clone()).await {
+        let _ = entry.fail("metadata_prepare_error").await;
+        tracing::warn!(trace_id, %error, "could not stage capture completion");
+        return Ok(());
+    }
+    let artifact = match store_checkpoint(entry, trace_id, encrypted).await {
+        Ok(artifact) => artifact,
+        Err(error) => {
+            let code = artifact_failure_code(&error).unwrap_or("checkpoint_store_error");
+            if !recoverable_artifact_commit_failure(code) {
+                let _ = entry.fail(code).await;
+            }
+            return Err(error);
+        }
+    };
+    match entry.complete(completion, artifact).await {
+        Ok(()) => tracing::info!(trace_id, "wrote capture checkpoint"),
+        Err(error) => tracing::warn!(trace_id, %error, "could not index capture checkpoint"),
+    }
+    Ok(())
+}
+
 async fn encrypt_checkpoint(
     checkpoint: CaptureCheckpoint,
     vault: Arc<Vault>,
@@ -1374,12 +1356,6 @@ struct StreamingOutputPreview {
     response_model: Option<String>,
 }
 
-struct StreamingResponseMetadata {
-    text: String,
-    truncated: bool,
-    response_model: Option<String>,
-}
-
 impl StreamingOutputPreview {
     fn new(provider: Provider, maximum_preview_chars: usize) -> Self {
         Self {
@@ -1415,13 +1391,13 @@ impl StreamingOutputPreview {
         }
     }
 
-    fn finish(self) -> StreamingResponseMetadata {
+    fn finish(self) -> ResponsePreviewMetadata {
         // Some providers send a final JSON body rather than SSE. It is safe to
         // ignore an incomplete event rather than index raw bytes.
         let preview = self.preview.finish();
-        StreamingResponseMetadata {
-            text: preview.text,
-            truncated: preview.truncated,
+        ResponsePreviewMetadata {
+            output_preview: preview.text,
+            output_preview_truncated: preview.truncated,
             response_model: self.response_model,
         }
     }
@@ -2220,7 +2196,7 @@ mod tests {
         }
         assert_eq!(preview.response_bytes, wire.len());
         let preview = preview.finish();
-        assert_eq!(preview.text, "Priced");
+        assert_eq!(preview.output_preview, "Priced");
         assert_eq!(preview.response_model.as_deref(), Some("gpt-5"));
     }
 
@@ -2248,7 +2224,7 @@ mod tests {
         );
         let preview = preview.finish();
         assert_eq!(preview.response_model.as_deref(), Some("claude-sonnet"));
-        assert_eq!(preview.text, "hello");
+        assert_eq!(preview.output_preview, "hello");
     }
 
     #[test]
