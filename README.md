@@ -25,6 +25,11 @@ server's admission-policy seam. Self-hosting does not require an Undertext accou
 
 This is pre-release software. Compatibility and artifact formats may change.
 
+Undertext's notary, gateway and web app are a hosted service with their own
+[terms](https://capture.undertext.sh/terms) and
+[privacy policy](https://capture.undertext.sh/privacy), which apply when this
+software talks to them. The software itself is under the [license below](#license).
+
 ## Trust boundary
 
 The capture service (an SDK in your process, or a capture server) sees
