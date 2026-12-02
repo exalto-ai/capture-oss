@@ -189,8 +189,10 @@ export function ProvidersView({ api, status }: { api: AdminApi; status: Status }
             </Title>
             <Text className="provider-boundary-note">
               Choose a provider route only when configuring an API or SDK client. Replace its base
-              URL and keep the API key and model selection in that client; Undertext Capture never
-              stores or substitutes the key.
+              URL and keep the API key and model selection in that client. Undertext Capture
+              forwards the key and never substitutes its own. A Notarized capture is saved with an
+              encrypted checkpoint that can rebuild the request, key included, so guard captures as
+              you would the key.
             </Text>
             <div className="provider-route-list provider-api-list">
               {apiRoutes.map((route) => (
