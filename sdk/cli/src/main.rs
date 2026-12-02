@@ -186,6 +186,10 @@ impl KeyArgs {
 
 /// `$XDG_CONFIG_HOME/undertext-capture/capture.key`, or under `~/.config`.
 fn default_key_file() -> Result<PathBuf> {
+    Ok(config_dir()?.join("capture.key"))
+}
+
+fn config_dir() -> Result<PathBuf> {
     let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         Some(config) => PathBuf::from(config),
         None => {
@@ -193,7 +197,30 @@ fn default_key_file() -> Result<PathBuf> {
                 .join(".config")
         }
     };
-    Ok(config.join("undertext-capture").join("capture.key"))
+    Ok(config.join("undertext-capture"))
+}
+
+fn show_terms_notice() {
+    // This records only that the notice was shown, not acceptance. A missing
+    // or unwritable config directory must not prevent the CLI from running.
+    let first_run = (|| -> Result<bool> {
+        let dir = config_dir()?;
+        create_private_dir(&dir)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join("terms-notice-shown"))
+        {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })();
+    if first_run.unwrap_or(true) {
+        say(
+            "Using Undertext's notary or gateway means you accept the Undertext Capture terms: https://capture.undertext.sh/terms",
+        );
+    }
 }
 
 /// Reads the hex capture key at `path`, creating one there if none exists.
@@ -516,7 +543,9 @@ async fn run_verify(args: VerifyArgs) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    show_terms_notice();
+    match cli.command {
         Command::Proxy(args) => run_proxy(args).await,
         Command::Seal(args) => run_seal(args).await,
         Command::Verify(args) => run_verify(args).await,
