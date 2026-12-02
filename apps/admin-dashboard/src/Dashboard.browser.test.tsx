@@ -632,7 +632,7 @@ describe('Notary admin dashboard', () => {
     await page.getByRole('button', { name: 'Copy OpenAI Codex base URL' }).click();
     expect(writeText).toHaveBeenLastCalledWith('http://127.0.0.1:8787/codex');
     await expect
-      .element(page.getByText(/never stores or substitutes the key/).first())
+      .element(page.getByText(/forwards the key and never substitutes its own/).first())
       .toBeVisible();
     await expect
       .poll(
