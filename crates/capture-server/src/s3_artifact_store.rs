@@ -198,6 +198,62 @@ impl S3ArtifactStore {
         })
     }
 
+    /// Erases all commit scopes and the exact legacy object of one artifact.
+    /// The private bucket must be unversioned (see the deployment runbook).
+    pub(crate) async fn erase_scopes(&self, key: &ArtifactKey) -> ArtifactResult<()> {
+        let sample = self.scoped_object_key(key, "00000000-0000-0000-0000-000000000000")?;
+        let prefix = sample
+            .rsplit_once('/')
+            .expect("scoped object has parent")
+            .0
+            .to_owned()
+            + "/";
+        let operation = async {
+            let objects = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(&prefix)
+                .max_keys(1000)
+                .send()
+                .await
+                .map_err(|e| backend(anyhow!(e).context("listing artifacts for erasure")))?;
+            for object in objects.contents() {
+                let object = object
+                    .key()
+                    .ok_or_else(|| backend(anyhow!("S3 object omitted key")))?;
+                if !object.starts_with(&prefix) {
+                    return Err(backend(anyhow!(
+                        "S3 returned an object outside cleanup scope"
+                    )));
+                }
+                self.client
+                    .delete_object()
+                    .bucket(&self.bucket)
+                    .key(object)
+                    .send()
+                    .await
+                    .map_err(|e| backend(anyhow!(e).context("erasing artifact")))?;
+            }
+            self.client
+                .delete_object()
+                .bucket(&self.bucket)
+                .key(self.object_key(key))
+                .send()
+                .await
+                .map_err(|e| backend(anyhow!(e).context("erasing legacy artifact")))?;
+            if objects.is_truncated() == Some(true) {
+                return Err(backend(anyhow!(
+                    "artifact cleanup has more objects; another sweep is required"
+                )));
+            }
+            Ok(())
+        };
+        tokio::time::timeout(self.operation_timeout, operation)
+            .await
+            .map_err(|_| backend(anyhow!("S3 artifact erasure timed out")))?
+    }
+
     pub(crate) async fn put_scoped(
         &self,
         key: &ArtifactKey,
@@ -588,7 +644,7 @@ impl S3ArtifactStore {
 
 /// A server stores each artifact under its claim's commit scope
 /// ([`S3ArtifactStore::put_scoped`], [`S3ArtifactStore::find_scoped`]), never
-/// reuses an existing trace package, and never deletes a Trace's bytes.
+/// reuses an existing trace package. Cleanup erases bytes through tombstones.
 fn server_requires_commit_scope() -> ArtifactStoreError {
     invalid(
         "server_requires_commit_scope",
@@ -1264,6 +1320,108 @@ mod tests {
                 .await
                 .unwrap(),
             b"first org"
+        );
+
+        // Erasure removes all commits of this artifact and is repeatable,
+        // without crossing organization, kind or neighboring Trace IDs.
+        let checkpoint_key =
+            ArtifactKey::new(org_key.trace_id(), ArtifactKind::CaptureCheckpoint).unwrap();
+        let neighbor = ArtifactKey::new(
+            format!("{}-neighbor", org_key.trace_id()),
+            ArtifactKind::TracePackage,
+        )
+        .unwrap();
+        let alternate = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        first
+            .put_scoped(
+                &org_key,
+                alternate,
+                ArtifactSource::from_bytes(b"old".to_vec()),
+                3,
+            )
+            .await
+            .unwrap();
+        second
+            .put_scoped(
+                &org_key,
+                COMMIT,
+                ArtifactSource::from_bytes(b"other".to_vec()),
+                5,
+            )
+            .await
+            .unwrap();
+        first
+            .put_scoped(
+                &checkpoint_key,
+                COMMIT,
+                ArtifactSource::from_bytes(b"private".to_vec()),
+                7,
+            )
+            .await
+            .unwrap();
+        first
+            .put_scoped(
+                &neighbor,
+                COMMIT,
+                ArtifactSource::from_bytes(b"near".to_vec()),
+                4,
+            )
+            .await
+            .unwrap();
+        first.erase_scopes(&org_key).await.unwrap();
+        first.erase_scopes(&org_key).await.unwrap();
+        assert!(
+            first
+                .find_scoped(&org_key, COMMIT, 9)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            first
+                .find_scoped(&org_key, alternate, 9)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            second
+                .find_scoped(&org_key, COMMIT, 9)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            first
+                .find_scoped(&checkpoint_key, COMMIT, 9)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            first
+                .find_scoped(&neighbor, COMMIT, 9)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // A late PUT is erased by the next tombstone sweep.
+        first
+            .put_scoped(
+                &org_key,
+                COMMIT,
+                ArtifactSource::from_bytes(b"late".to_vec()),
+                4,
+            )
+            .await
+            .unwrap();
+        first.erase_scopes(&org_key).await.unwrap();
+        assert!(
+            first
+                .find_scoped(&org_key, COMMIT, 9)
+                .await
+                .unwrap()
+                .is_none()
         );
 
         let scoped_key =
