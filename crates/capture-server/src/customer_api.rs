@@ -16,11 +16,11 @@ use std::{path::Path, sync::Arc};
 use anyhow::{Context as _, Result};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Extension, Path as AxumPath, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{delete, get},
 };
 use capture_engine::api::{ApiContext, ApiContextSource, ApiError};
 use k256::elliptic_curve::subtle::ConstantTimeEq as _;
@@ -94,7 +94,7 @@ impl CustomerApiState {
 
 /// The organization an authenticated request acts for.
 #[derive(Clone)]
-struct RequestOrganization(OrganizationId);
+pub(crate) struct RequestOrganization(OrganizationId);
 
 impl ApiContextSource for CustomerApiState {
     fn api_context(&self, request: &Parts) -> Result<ApiContext, ApiError> {
@@ -117,6 +117,7 @@ impl ApiContextSource for CustomerApiState {
 /// including unknown ones, requires capture-api's token and an organization.
 pub(crate) fn router(state: CustomerApiState) -> Router {
     let customer = capture_engine::api::routes::<CustomerApiState>()
+        .route("/v1/traces/{trace_id}", delete(delete_trace))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .with_state(state.clone());
     Router::new()
@@ -146,6 +147,32 @@ pub(crate) fn router(state: CustomerApiState) -> Router {
         .layer(SetSensitiveRequestHeadersLayer::new(std::iter::once(
             header::AUTHORIZATION,
         )))
+}
+
+/// This mutation is served only by the private customer listener. capture-api
+/// authenticates the organization's owner before forwarding it.
+#[utoipa::path(delete, path = "/v1/traces/{trace_id}", summary = "Delete a hosted capture", description = "Private customer listener only. Removes capture metadata and durably queues artifact erasure. Active capture or sealing returns a conflict. Independently shared packages are unaffected.", params(("trace_id" = String, Path), ("Capture-Organization" = String, Header)), responses((status = 204), (status = 400, body = capture_engine::api::ErrorEnvelope), (status = 401, body = capture_engine::api::ErrorEnvelope), (status = 404, body = capture_engine::api::ErrorEnvelope), (status = 409, body = capture_engine::api::ErrorEnvelope), (status = 500, body = capture_engine::api::ErrorEnvelope), (status = 503, body = capture_engine::api::ErrorEnvelope)), security(("customerToken" = [])), tag = "captures")]
+pub(crate) async fn delete_trace(
+    State(state): State<CustomerApiState>,
+    Extension(RequestOrganization(organization)): Extension<RequestOrganization>,
+    AxumPath(trace_id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    use crate::metadata_store::TraceDeletionOutcome;
+    crate::metadata_store::validate_trace_id(&trace_id)
+        .map_err(|_| ApiError::bad_request("invalid_identifier"))?;
+    match state
+        .cluster_runtime
+        .metadata()
+        .delete_hosted_trace(&organization, &trace_id)
+        .await
+        .map_err(|_| ApiError::internal("capture_deletion_failed"))?
+    {
+        TraceDeletionOutcome::Deleted => Ok(StatusCode::NO_CONTENT),
+        TraceDeletionOutcome::NotFound => Err(ApiError::not_found("trace_not_found")),
+        TraceDeletionOutcome::CaptureActive | TraceDeletionOutcome::NotarizationActive => {
+            Err(ApiError::conflict("capture_active"))
+        }
+    }
 }
 
 /// Readiness follows the replica lifecycle, so a starting or draining

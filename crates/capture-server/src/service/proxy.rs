@@ -468,6 +468,11 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
     let (heartbeat_shutdown_tx, heartbeat_shutdown_rx) = watch::channel(false);
     cluster_runtime.mark_ready();
     let mut heartbeat = spawn_server_heartbeat(cluster_runtime.clone(), heartbeat_shutdown_rx);
+    let cleanup = crate::artifact_cleanup::spawn_cleanup(
+        cluster_runtime.metadata().clone(),
+        persistence.artifacts.clone(),
+        shutdown_rx.clone(),
+    );
     let capture_recovery =
         spawn_capture_recovery_worker(recovery, cluster_runtime.clone(), shutdown_rx.clone());
     let notarizations: Arc<dyn NotarizationQueue> = Arc::new(ClusterNotarizationQueue::new(
@@ -541,6 +546,7 @@ pub async fn run(args: ProxyArgs) -> Result<()> {
     }
     tracing::info!("Notary daemon draining before shutdown");
     let _ = shutdown_tx.send(true);
+    cleanup.abort();
     let mut forced_server_shutdown = false;
     match exit {
         Exit::Requested => {

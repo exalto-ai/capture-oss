@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Undertext Capture server administration API",
-    "description": "Capture server administration API. Every /v1 route requires the configured HTTP Basic credentials, or a dashboard session started with them.",
+    "description": "Operator routes require configured HTTP Basic credentials or a dashboard session. DELETE /v1/traces/{trace_id} is served only by the private customer listener, with its service token and Capture-Organization header.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -767,6 +767,94 @@
         "security": [
           {
             "basicAuth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "captures"
+        ],
+        "summary": "Delete a hosted capture",
+        "description": "Private customer listener only. Removes capture metadata and durably queues artifact erasure. Active capture or sealing returns a conflict. Independently shared packages are unaffected.",
+        "operationId": "delete_trace",
+        "parameters": [
+          {
+            "name": "trace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Capture-Organization",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "customerToken": []
           }
         ]
       }
@@ -2098,6 +2186,10 @@
       "basicAuth": {
         "type": "http",
         "scheme": "basic"
+      },
+      "customerToken": {
+        "type": "http",
+        "scheme": "bearer"
       }
     }
   },

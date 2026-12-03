@@ -15,6 +15,7 @@ pub use capture_core::*;
 pub use capture_engine::{artifact_store, config, metadata, metadata_store, organization};
 
 pub mod admin;
+mod artifact_cleanup;
 mod cluster_runtime;
 mod customer_api;
 mod persistence;

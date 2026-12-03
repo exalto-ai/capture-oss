@@ -38,7 +38,7 @@ use crate::{
 };
 
 const MIGRATION_LOCK_NAMESPACE: &str = "ucp/captured-postgres-migrations/v1";
-const LATEST_SCHEMA_VERSION: i64 = 6;
+const LATEST_SCHEMA_VERSION: i64 = 7;
 const INITIAL_MIGRATION: &str = include_str!("../migrations-postgres-daemon/0001_initial.sql");
 const CAPTURE_MODES_MIGRATION: &str =
     include_str!("../migrations-postgres-daemon/0002_capture_modes.sql");
@@ -49,7 +49,7 @@ const DROP_TRACE_SHARES_MIGRATION: &str =
     include_str!("../migrations-postgres-daemon/0005_drop_trace_shares.sql");
 const DROP_REGISTRY_MIGRATION: &str =
     include_str!("../migrations-postgres-daemon/0006_drop_registry.sql");
-const MIGRATIONS: [(i64, &str, &str); 6] = [
+const MIGRATIONS: [(i64, &str, &str); 7] = [
     (1, "initial captured metadata schema", INITIAL_MIGRATION),
     (
         2,
@@ -60,6 +60,11 @@ const MIGRATIONS: [(i64, &str, &str); 6] = [
     (4, "pin only the vault key", VAULT_PIN_MIGRATION),
     (5, "drop trace shares", DROP_TRACE_SHARES_MIGRATION),
     (6, "drop the shared Registry", DROP_REGISTRY_MIGRATION),
+    (
+        7,
+        "capture artifact cleanup",
+        include_str!("../migrations-postgres-daemon/0007_capture_artifact_cleanup.sql"),
+    ),
 ];
 
 /// A pooled PostgreSQL metadata backend whose schema has already been migrated.
@@ -69,7 +74,7 @@ const MIGRATIONS: [(i64, &str, &str); 6] = [
 /// through [`PostgresOrganizationStore`].
 #[derive(Clone)]
 pub(crate) struct PostgresMetadataStore {
-    pool: PgPool,
+    pub(super) pool: PgPool,
     full_text_search: bool,
 }
 
@@ -2646,12 +2651,13 @@ mod tests {
 
     use crate::{
         NotarizationPhase,
-        artifact_store::{ArtifactKind, ArtifactLocator},
+        artifact_store::{ArtifactKey, ArtifactKind, ArtifactLocator, ArtifactRecord},
         config::PostgresSslMode,
         metadata::{CaptureMode, EventFilters},
         metadata::{NewTrace, TerminalOperationResult, TraceFilters},
         metadata_store::{
-            CaptureClaim, MetadataStore, MetadataStoreError, ReplicaIdentity, conformance,
+            CaptureClaim, MetadataStore, MetadataStoreError, ReplicaIdentity, TraceDeletionOutcome,
+            conformance,
         },
         organization::OrganizationId,
     };
@@ -2659,7 +2665,7 @@ mod tests {
     use super::{
         MIGRATION_LOCK_NAMESPACE, MIGRATIONS, PostgresMetadataStore,
         configure_cluster_compatibility, migrate_database, migrate_database_through,
-        test_postgres::TestPostgres,
+        test_postgres::{TestPostgres, server_store},
     };
 
     fn organization(value: &str) -> OrganizationId {
@@ -2905,6 +2911,123 @@ mod tests {
                 .is_none()
         );
         assert_eq!(snapshot(first.as_ref()).await, before);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and a disposable PostgreSQL container"]
+    async fn deletion_and_sealing_preserve_durable_erasure() {
+        let server = TestPostgres::start().await;
+        let store = server_store(&server, "cleanup", &"ab".repeat(32)).await;
+        let org = OrganizationId::parse("cleanup-org").unwrap();
+        let other = OrganizationId::parse("other-org").unwrap();
+        let view = store.organization_store(&org);
+        let owner = ReplicaIdentity::new("cleanup-replica").unwrap();
+        store
+            .register_replica(&owner, &"ab".repeat(32), 300)
+            .await
+            .unwrap();
+        let trace_id = "trc-cleanup-test";
+        let claim = CaptureClaim::new(org.clone(), trace_id, owner.clone());
+        store
+            .begin_capture_claimed(conformance::new_capture(trace_id, 1), &claim, 300)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.delete_hosted_trace(&other, trace_id).await.unwrap(),
+            TraceDeletionOutcome::NotFound
+        );
+        assert_eq!(
+            store.delete_hosted_trace(&org, trace_id).await.unwrap(),
+            TraceDeletionOutcome::CaptureActive
+        );
+        let checkpoint = conformance::artifact(trace_id, ArtifactKind::CaptureCheckpoint, 1)
+            .with_commit_id(&claim.commit_id)
+            .unwrap();
+        let mut completion = conformance::completion(trace_id, 2, 200);
+        completion.expected_artifact_size_bytes = checkpoint.size_bytes;
+        completion.expected_artifact_sha256 = checkpoint.sha256.clone();
+        store
+            .prepare_capture_completion_claimed(completion.clone(), &claim, 300)
+            .await
+            .unwrap();
+        store
+            .complete_capture_claimed(completion, checkpoint, &claim)
+            .await
+            .unwrap();
+        // Age alone never removes an unsealed capture or its checkpoint.
+        assert_eq!(
+            view.trace(trace_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .created_at_unix_ms,
+            1
+        );
+        assert_eq!(view.artifacts(trace_id).await.unwrap().len(), 1);
+        let (operation, _) = view
+            .enqueue_notarization(trace_id, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.delete_hosted_trace(&org, trace_id).await.unwrap(),
+            TraceDeletionOutcome::NotarizationActive
+        );
+        let proof_claim = store
+            .claim_next_notarization_claimed(&owner, &uuid::Uuid::new_v4().to_string(), 300)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.delete_hosted_trace(&org, trace_id).await.unwrap(),
+            TraceDeletionOutcome::NotarizationActive
+        );
+        let package = ArtifactRecord::new(
+            ArtifactKey::new(trace_id, ArtifactKind::TracePackage).unwrap(),
+            ArtifactLocator::from_stored("fixture://package").unwrap(),
+            1,
+            "ab".repeat(32),
+        )
+        .unwrap()
+        .with_commit_id(&proof_claim.commit_id)
+        .unwrap();
+        store
+            .complete_notarization_claimed(&proof_claim, package, 4)
+            .await
+            .unwrap();
+        let artifacts = view.artifacts(trace_id).await.unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].key.kind(), ArtifactKind::TracePackage);
+        let queued: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM captured.artifact_cleanup WHERE trace_id=$1")
+                .bind(trace_id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 1);
+        assert_eq!(
+            store.delete_hosted_trace(&org, trace_id).await.unwrap(),
+            TraceDeletionOutcome::Deleted
+        );
+        assert_eq!(
+            store.delete_hosted_trace(&org, trace_id).await.unwrap(),
+            TraceDeletionOutcome::NotFound
+        );
+        assert!(view.trace(trace_id).await.unwrap().is_none());
+        assert!(
+            view.operation(&operation.operation_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(view.artifacts(trace_id).await.unwrap().is_empty());
+        let queued: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM captured.artifact_cleanup WHERE trace_id=$1")
+                .bind(trace_id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 2);
     }
 
     #[tokio::test]
@@ -3635,7 +3758,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
         let trace_shares: bool =
             sqlx::query_scalar("SELECT to_regclass('captured.trace_shares') IS NOT NULL")
                 .fetch_one(&pool)
@@ -3749,6 +3872,96 @@ mod tests {
                 .events
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and a disposable PostgreSQL container"]
+    async fn cleanup_migration_backfills_sealed_checkpoints() {
+        let server = TestPostgres::start().await;
+        let url = server.create_database("cleanup_migration").await;
+        migrate_database_through(
+            &url,
+            PostgresSslMode::Disable,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &MIGRATIONS[..6],
+        )
+        .await
+        .unwrap();
+        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        sqlx::raw_sql("INSERT INTO captured.traces (trace_id, organization_id, created_at_unix_ms, provider, operation, streaming, request_bytes, prompt_preview, prompt_preview_truncated, config_fingerprint, capture_status, notarization_status, evidence_kind)
+            VALUES ('trc-sealed-old', 'org-old', 1, 'openai', 'responses', false, 12, 'private preview', false, 'sha256:test', 'captured', 'succeeded', 'notarized');
+            INSERT INTO captured.artifacts (trace_id, kind, locator, size_bytes, sha256, state)
+            VALUES ('trc-sealed-old', 'capture_checkpoint', 'fixture://checkpoint', 11, repeat('a',64), 'available'),
+                   ('trc-sealed-old', 'trace_package', 'fixture://package', 22, repeat('b',64), 'available');")
+            .execute(&pool).await.unwrap();
+        migrate_database(
+            &url,
+            PostgresSslMode::Disable,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let kinds: Vec<String> = sqlx::query_scalar(
+            "SELECT kind FROM captured.artifacts WHERE trace_id='trc-sealed-old'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kinds, ["trace_package"]);
+        let cleanup: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT organization_id, trace_id, kind FROM captured.artifact_cleanup")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            cleanup,
+            [(
+                "org-old".into(),
+                "trc-sealed-old".into(),
+                "capture_checkpoint".into()
+            )]
+        );
+        // An older replica can still finish sealing after the migration.
+        // Rolling back that transition must also roll back cleanup intent.
+        sqlx::raw_sql("INSERT INTO captured.traces (trace_id, organization_id, created_at_unix_ms, provider, operation, streaming, request_bytes, prompt_preview, prompt_preview_truncated, config_fingerprint, capture_status, notarization_status, evidence_kind)
+            VALUES ('trc-rolling', 'org-old', 1, 'openai', 'responses', false, 12, 'preview', false, 'sha256:test', 'captured', 'failed', 'notarized');
+            INSERT INTO captured.artifacts (trace_id, kind, locator, size_bytes, sha256, state)
+            VALUES ('trc-rolling', 'capture_checkpoint', 'fixture://checkpoint', 11, repeat('a',64), 'available');")
+            .execute(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("UPDATE captured.traces SET notarization_status='succeeded' WHERE trace_id='trc-rolling'").execute(&mut *tx).await.unwrap();
+        tx.rollback().await.unwrap();
+        let checkpoints: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM captured.artifacts WHERE trace_id='trc-rolling'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(checkpoints, 1);
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM captured.artifact_cleanup WHERE trace_id='trc-rolling'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 0);
+        sqlx::query("UPDATE captured.traces SET notarization_status='succeeded' WHERE trace_id='trc-rolling'").execute(&pool).await.unwrap();
+        let checkpoints: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM captured.artifacts WHERE trace_id='trc-rolling'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(checkpoints, 0);
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM captured.artifact_cleanup WHERE trace_id='trc-rolling'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 1);
     }
 
     #[tokio::test]

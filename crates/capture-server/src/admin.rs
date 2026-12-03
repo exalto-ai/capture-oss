@@ -244,7 +244,7 @@ fn embedded_dashboard_response(path: &str) -> Response {
         title = "Undertext Capture server administration API",
         license(name = "MIT", identifier = "MIT"),
         version = "1.0.0",
-        description = "Capture server administration API. Every /v1 route requires the configured HTTP Basic credentials, or a dashboard session started with them."
+        description = "Operator routes require configured HTTP Basic credentials or a dashboard session. DELETE /v1/traces/{trace_id} is served only by the private customer listener, with its service token and Capture-Organization header."
     ),
     paths(
         health,
@@ -259,6 +259,7 @@ fn embedded_dashboard_response(path: &str) -> Response {
         providers,
         capture_engine::api::traces,
         capture_engine::api::trace,
+        crate::customer_api::delete_trace,
         capture_engine::api::start_notarization,
         capture_engine::api::operation,
         capture_engine::api::trace_content,
@@ -294,6 +295,10 @@ impl Modify for SecurityAddon {
             security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme},
         };
         if let Some(components) = openapi.components.as_mut() {
+            components.add_security_scheme(
+                "customerToken",
+                SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+            );
             components.add_security_scheme(
                 "basicAuth",
                 SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Basic).build()),
@@ -977,7 +982,13 @@ mod tests {
                         .is_some_and(|value| !value.is_empty()),
                     "OpenAPI {method} {path} is missing a description"
                 );
-                if path.starts_with("/v1/") {
+                if path == "/v1/traces/{trace_id}" && method == "delete" {
+                    assert_eq!(
+                        operation["security"],
+                        serde_json::json!([{"customerToken": []}])
+                    );
+                    assert!(operation["responses"]["401"].is_object());
+                } else if path.starts_with("/v1/") {
                     assert_eq!(
                         operation["security"],
                         serde_json::json!([{"basicAuth": []}]),
@@ -993,6 +1004,6 @@ mod tests {
                 documented_operations += 1;
             }
         }
-        assert_eq!(documented_operations, 19);
+        assert_eq!(documented_operations, 20);
     }
 }
