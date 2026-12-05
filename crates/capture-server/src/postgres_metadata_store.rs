@@ -116,6 +116,9 @@ impl PostgresMetadataStore {
             let pool = PgPoolOptions::new()
                 .max_connections(max_connections)
                 .acquire_timeout(acquire_timeout)
+                // Recycle connections before a database proxy drains them.
+                .max_lifetime(Duration::from_secs(600))
+                .idle_timeout(Duration::from_secs(300))
                 .connect_with(options)
                 .await
                 .map_err(|error| db(anyhow!(error).context("opening daemon PostgreSQL pool")))?;
@@ -230,10 +233,24 @@ async fn migrate_database_through(
         .execute(&mut *transaction)
         .await
         .context("creating daemon metadata schema")?;
-    sqlx::query("REVOKE ALL ON SCHEMA captured FROM PUBLIC")
-        .execute(&mut *transaction)
-        .await
-        .context("restricting daemon metadata schema")?;
+    // Managed hosts can reject even a no-op REVOKE from PUBLIC. Only issue
+    // it when needed; if revocation is needed but forbidden, fail closed.
+    let public_has_access: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_namespace n,
+                LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) a
+            WHERE n.nspname = 'captured' AND a.grantee = 0
+        )",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .context("checking daemon metadata schema permissions")?;
+    if public_has_access {
+        sqlx::query("REVOKE ALL ON SCHEMA captured FROM PUBLIC")
+            .execute(&mut *transaction)
+            .await
+            .context("restricting daemon metadata schema")?;
+    }
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS captured.schema_migrations (
             version BIGINT PRIMARY KEY,
@@ -3542,6 +3559,17 @@ mod tests {
         )
         .await
         .expect("apply isolated daemon migration");
+        let pool = PgPoolOptions::new()
+            .connect(&blank_url)
+            .await
+            .expect("open migrated test database");
+        sqlx::raw_sql(
+            "CREATE ROLE daemon_public_probe NOLOGIN;
+             GRANT USAGE ON SCHEMA captured TO PUBLIC;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         migrate_database(
             &blank_url,
             PostgresSslMode::Disable,
@@ -3550,10 +3578,16 @@ mod tests {
         )
         .await
         .expect("daemon migration is idempotent");
-        let pool = PgPoolOptions::new()
-            .connect(&blank_url)
-            .await
-            .expect("open migrated test database");
+        let public_can_access: bool = sqlx::query_scalar(
+            "SELECT has_schema_privilege('daemon_public_probe', 'captured', 'USAGE')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            !public_can_access,
+            "migration removes existing PUBLIC access"
+        );
         let daemon_journal: bool =
             sqlx::query_scalar("SELECT to_regclass('captured.schema_migrations') IS NOT NULL")
                 .fetch_one(&pool)
