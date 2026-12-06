@@ -725,13 +725,13 @@ fn scan_public_bytes(
         b"authorization: bearer ",
         b"authorization: basic ",
         b"proxy-authorization:",
-        b"x-api-key:",
         b"-----begin private key-----",
         b"-----begin rsa private key-----",
         b"-----begin ec private key-----",
         b"aws_secret_access_key",
     ];
     if patterns.iter().any(|pattern| contains(&lower, pattern))
+        || has_unsafe_api_key_header(&lower, location)
         || contains_prefixed_token(bytes, b"sk-ant-")
         || contains_prefixed_token(bytes, b"sk-or-v1-")
         || contains_prefixed_token(bytes, b"sk-proj-")
@@ -742,6 +742,34 @@ fn scan_public_bytes(
         return Err(PublicPackageSafetyError::new("secret_pattern", location));
     }
     Ok(())
+}
+
+fn has_unsafe_api_key_header(lower: &[u8], location: PublicPackageLocation) -> bool {
+    const NAME: &[u8] = b"x-api-key:";
+    let contains_wire_headers = matches!(
+        location,
+        PublicPackageLocation::RequestHeaders
+            | PublicPackageLocation::ResponseHeaders
+            | PublicPackageLocation::Evidence
+            | PublicPackageLocation::Archive
+    );
+    lower.windows(NAME.len()).enumerate().any(|(start, name)| {
+        if name != NAME {
+            return false;
+        }
+        if !contains_wire_headers || !lower[..start].ends_with(b"\r\n") {
+            return true;
+        }
+        // The HTTP disclosure masks hidden bytes with NULs. The TLSNotary
+        // presentation omits them. Both retain the field's CRLF boundaries.
+        let mut rest = lower[start + NAME.len()..]
+            .iter()
+            .copied()
+            .skip_while(|byte| matches!(byte, 0 | b' ' | b'\t'));
+        rest.next() != Some(b'\r')
+            || rest.next() != Some(b'\n')
+            || matches!(rest.next(), Some(b' ' | b'\t'))
+    })
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1330,6 +1358,60 @@ mod tests {
                 "high_entropy_value"
             );
         }
+    }
+
+    #[test]
+    fn accepts_the_redacted_api_key_in_both_evidence_kinds() {
+        for (kind, evidence) in [
+            (EvidenceKind::Witnessed, b"signed receipt".as_slice()),
+            // The TLSNotary presentation omits the hidden bytes entirely.
+            (
+                EvidenceKind::Notarized,
+                b"HTTP/1.1\r\nX-Api-Key: \r\n\r\n".as_slice(),
+            ),
+        ] {
+            let manifest = serde_json::json!({"format": kind.evidence_format()}).to_string();
+            let package = build_trace_package_archive_from_entries(TracePackageArchiveEntries {
+                kind,
+                evidence,
+                manifest_json: manifest.as_bytes(),
+                request_disclosed_http:
+                    b"POST /v1/messages HTTP/1.1\r\nx-api-key: \0\0\0\r\n\r\n{}",
+                response_disclosed_http: b"HTTP/1.1 200 OK\r\n\r\n{}",
+                trace_otlp_json: b"{}",
+            })
+            .unwrap();
+            validate_with(&package, anthropic_messages_context()).unwrap();
+        }
+    }
+
+    #[test]
+    fn api_key_values_remain_private() {
+        let package = package_of(
+            br#"{"format":"ucp/trace-evidence/v1"}"#,
+            b"POST / HTTP/1.1\r\nX-API-Key: \0visible\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\n\r\n{}",
+            b"{}",
+        );
+        let error = validate_public_trace_package_with_context_and_force(
+            &package,
+            anthropic_messages_context(),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "credential_header_disclosed");
+
+        let unsafe_headers: &[&[u8]] = &[
+            b"\r\nx-api-key: ordinary-value\r\n",
+            b"\r\nx-api-key: \0\r\n continued",
+            b"\r\nx-api-key: \0",
+            b"\r\nx-api-key: \0\r\nX-API-KEY: visible\r\n",
+        ];
+        for bytes in unsafe_headers {
+            assert!(scan_public_bytes(bytes, PublicPackageLocation::Evidence).is_err());
+        }
+        let quoted = package_with(r#"{"text":"\r\nx-api-key: \r\n"}"#, "{}", safe_trace());
+        assert_eq!(validate(&quoted).unwrap_err().code, "secret_pattern");
     }
 
     #[test]
