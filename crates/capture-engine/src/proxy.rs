@@ -1281,11 +1281,6 @@ struct ResponsePreviewMetadata {
     output_preview_truncated: bool,
 }
 
-struct Preview {
-    text: String,
-    truncated: bool,
-}
-
 /// Pulls only known textual message fields from a supported request shape. It
 /// intentionally never indexes raw HTTP, headers, or tool-call arguments.
 fn request_preview_metadata(
@@ -1311,11 +1306,10 @@ fn request_preview_metadata(
             append_messages(&mut preview, value.get("input"));
         }
         Provider::Anthropic => {
-            append_text_value(&mut preview, value.get("system"));
+            preview.push_parts(text_parts(value.get("system")));
             append_messages(&mut preview, value.get("messages"));
         }
     }
-    let preview = preview.finish();
     RequestPreviewMetadata {
         stream: value.get("stream").and_then(serde_json::Value::as_bool) == Some(true),
         requested_model,
@@ -1335,7 +1329,6 @@ fn response_preview_metadata(
     };
     let mut preview = LimitedText::new(maximum_preview_chars);
     append_response_text(provider, &mut preview, &value, false);
-    let preview = preview.finish();
     ResponsePreviewMetadata {
         response_model: value
             .get("model")
@@ -1394,10 +1387,9 @@ impl StreamingOutputPreview {
     fn finish(self) -> ResponsePreviewMetadata {
         // Some providers send a final JSON body rather than SSE. It is safe to
         // ignore an incomplete event rather than index raw bytes.
-        let preview = self.preview.finish();
         ResponsePreviewMetadata {
-            output_preview: preview.text,
-            output_preview_truncated: preview.truncated,
+            output_preview: self.preview.text,
+            output_preview_truncated: self.preview.truncated,
             response_model: self.response_model,
         }
     }
@@ -1430,6 +1422,7 @@ fn response_model_from_stream_event(value: &serde_json::Value) -> Option<String>
 
 struct LimitedText {
     maximum_chars: usize,
+    used_chars: usize,
     text: String,
     truncated: bool,
 }
@@ -1438,26 +1431,35 @@ impl LimitedText {
     fn new(maximum_chars: usize) -> Self {
         Self {
             maximum_chars,
+            used_chars: 0,
             text: String::new(),
             truncated: false,
         }
     }
 
+    fn done(&self) -> bool {
+        self.maximum_chars == 0 || self.truncated
+    }
+
     fn push(&mut self, text: &str) {
-        if text.is_empty() || self.truncated || self.maximum_chars == 0 {
+        if self.done() {
             return;
         }
-        let used = self.text.chars().count();
-        let available = self.maximum_chars.saturating_sub(used);
-        if available == 0 {
-            self.truncated = true;
-            return;
+        for ch in text.chars() {
+            if self.used_chars == self.maximum_chars {
+                self.truncated = true;
+                break;
+            }
+            self.text.push(ch);
+            self.used_chars += 1;
         }
-        let mut characters = text.chars();
-        let prefix = characters.by_ref().take(available).collect::<String>();
-        self.text.push_str(&prefix);
-        if characters.next().is_some() {
-            self.truncated = true;
+    }
+
+    fn push_parts<'a>(&mut self, mut parts: impl Iterator<Item = &'a str>) {
+        while !self.done()
+            && let Some(part) = parts.next()
+        {
+            self.push(part);
         }
     }
 
@@ -1466,30 +1468,24 @@ impl LimitedText {
             self.push("\n");
         }
     }
-
-    fn finish(self) -> Preview {
-        Preview {
-            text: self.text,
-            truncated: self.truncated,
-        }
-    }
 }
 
 fn append_messages(preview: &mut LimitedText, value: Option<&serde_json::Value>) {
     let Some(messages) = value.and_then(serde_json::Value::as_array) else {
-        append_text_value(preview, value);
+        preview.push_parts(text_parts(value));
         return;
     };
     for message in messages {
+        if preview.done() {
+            break;
+        }
         let Some(message) = message.as_object() else {
-            append_text_value(preview, Some(message));
+            preview.push_parts(text_parts(Some(message)));
             continue;
         };
         let content = message.get("content").or_else(|| message.get("text"));
-        let mut message_preview = LimitedText::new(usize::MAX);
-        append_text_value(&mut message_preview, content);
-        let message_preview = message_preview.finish();
-        if message_preview.text.is_empty() {
+        let mut parts = text_parts(content).peekable();
+        if parts.peek().is_none() {
             continue;
         }
         preview.separator();
@@ -1497,36 +1493,28 @@ fn append_messages(preview: &mut LimitedText, value: Option<&serde_json::Value>)
             preview.push(role);
             preview.push(": ");
         }
-        preview.push(&message_preview.text);
+        preview.push_parts(parts);
     }
 }
 
-fn append_text_value(preview: &mut LimitedText, value: Option<&serde_json::Value>) {
-    let Some(value) = value else {
-        return;
-    };
-    if let Some(text) = value.as_str() {
-        preview.push(text);
-        return;
-    }
-    let Some(items) = value.as_array() else {
-        return;
-    };
-    for item in items {
-        if let Some(text) = item.as_str() {
-            preview.push(text);
-            continue;
-        }
-        let Some(item) = item.as_object() else {
-            continue;
-        };
-        let kind = item.get("type").and_then(serde_json::Value::as_str);
-        if matches!(kind, Some("text" | "input_text" | "output_text"))
-            && let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
-        {
-            preview.push(text);
-        }
-    }
+/// Providers send visible text as a string or as a list of strings and typed blocks.
+fn text_parts(value: Option<&serde_json::Value>) -> impl Iterator<Item = &str> {
+    let text = value.and_then(serde_json::Value::as_str);
+    let items = value
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten();
+    text.into_iter()
+        .chain(items.filter_map(|item| {
+            if let Some(text) = item.as_str() {
+                return Some(text);
+            }
+            match item.get("type")?.as_str()? {
+                "text" | "input_text" | "output_text" => item.get("text")?.as_str(),
+                _ => None,
+            }
+        }))
+        .filter(|text| !text.is_empty())
 }
 
 fn append_response_text(
@@ -1535,6 +1523,9 @@ fn append_response_text(
     value: &serde_json::Value,
     streaming: bool,
 ) {
+    if preview.done() {
+        return;
+    }
     match provider {
         Provider::Anthropic => {
             if streaming {
@@ -1546,7 +1537,7 @@ fn append_response_text(
                     preview.push(text);
                 }
             } else {
-                append_text_value(preview, value.get("content"));
+                preview.push_parts(text_parts(value.get("content")));
             }
         }
         Provider::Openai
@@ -1556,15 +1547,11 @@ fn append_response_text(
         | Provider::Gemini => {
             if streaming {
                 if let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) {
-                    for choice in choices {
-                        if let Some(text) = choice
-                            .get("delta")
-                            .and_then(|delta| delta.get("content"))
-                            .and_then(serde_json::Value::as_str)
-                        {
-                            preview.push(text);
-                        }
-                    }
+                    preview.push_parts(
+                        choices
+                            .iter()
+                            .filter_map(|choice| choice.get("delta")?.get("content")?.as_str()),
+                    );
                 }
                 if let Some(text) = value.get("delta").and_then(serde_json::Value::as_str) {
                     preview.push(text);
@@ -1574,19 +1561,20 @@ fn append_response_text(
                     preview.push(text);
                 }
                 if let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) {
-                    for choice in choices {
-                        append_text_value(
-                            preview,
+                    preview.push_parts(choices.iter().flat_map(|choice| {
+                        text_parts(
                             choice
                                 .get("message")
                                 .and_then(|message| message.get("content")),
-                        );
-                    }
+                        )
+                    }));
                 }
                 if let Some(output) = value.get("output").and_then(serde_json::Value::as_array) {
-                    for item in output {
-                        append_text_value(preview, item.get("content"));
-                    }
+                    preview.push_parts(
+                        output
+                            .iter()
+                            .flat_map(|item| text_parts(item.get("content"))),
+                    );
                 }
             }
         }
@@ -2183,6 +2171,45 @@ mod tests {
             "Be concise\nuser: Use the weather tool"
         );
         assert!(!anthropic.prompt_preview.contains("private tool result"));
+    }
+
+    #[test]
+    fn prompt_previews_keep_unicode_boundaries_and_skip_empty_messages() {
+        let body = r#"{
+            "model":"claude-test","stream":true,"system":"📋",
+            "messages":[
+                {"role":"user","content":["",{"type":"text","text":"é"},{"type":"text","text":"猫"}]},
+                {"role":"assistant","content":[{"type":"tool_use","text":"internal"}]},
+                {"role":"user","content":["",{"type":"text","text":""}]}
+            ]
+        }"#;
+        let full = "📋\nuser: é猫";
+        for limit in 0..=full.chars().count() + 1 {
+            let metadata = request_preview_metadata(Provider::Anthropic, body.as_bytes(), limit);
+            assert_eq!(
+                metadata.prompt_preview,
+                full.chars().take(limit).collect::<String>()
+            );
+            assert_eq!(
+                metadata.prompt_preview_truncated,
+                limit > 0 && limit < full.chars().count()
+            );
+            assert_eq!(metadata.requested_model.as_deref(), Some("claude-test"));
+            assert!(metadata.stream);
+        }
+    }
+
+    #[test]
+    fn finished_previews_stop_consuming_text_parts() {
+        for limit in [0, 1] {
+            let mut preview = LimitedText::new(limit);
+            let mut parts = ["é猫", "unused"].into_iter();
+            preview.push_parts(&mut parts);
+            assert_eq!(
+                parts.next(),
+                Some(if limit == 0 { "é猫" } else { "unused" })
+            );
+        }
     }
 
     #[test]
