@@ -30,6 +30,11 @@ The workspace `Cargo.toml` redirects the git dependency to this path with a
    stack use constant and input-independent. The check is an iterative
    string-aware scan and never rejects input the grammar would accept below
    the depth limit.
+3. **Fallible HTTP spans** (`spansy/src/http/span.rs`). Malformed client-controlled
+   headers, body lengths, chunk framing, and trailer names now return
+   `ParseError` instead of panicking or wrapping an offset. The notary parses
+   these bytes in Witnessed sessions, so a panic could terminate its serving
+   task. Valid HTTP spans and their ranges are unchanged.
 
 Parser unit tests covering long escape-dense strings, `\uXXXX` escapes, span
 stability, and the nesting boundary live in `spansy/src/json/span.rs`.

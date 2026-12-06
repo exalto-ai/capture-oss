@@ -1,6 +1,5 @@
 use std::{
     fs,
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -443,11 +442,6 @@ pub async fn serve_on_listener(
         println!("Notary server public key: {}", config.public_key);
     }
 
-    enum ServeEvent {
-        Shutdown,
-        ConnectionFinished(Option<std::result::Result<(), tokio::task::JoinError>>),
-        Accepted(std::io::Result<(tokio::net::TcpStream, SocketAddr)>),
-    }
     let mut connections = JoinSet::new();
     let (connection_stop, connection_shutdown) = watch::channel(false);
     let mut result = Ok(());
@@ -455,35 +449,28 @@ pub async fn serve_on_listener(
         if *shutdown.borrow() {
             break;
         }
-        let event = tokio::select! {
+        let accepted = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    ServeEvent::Shutdown
-                } else {
-                    continue;
+                    break;
                 }
-            }
-            connection = connections.join_next(), if !connections.is_empty() => {
-                ServeEvent::ConnectionFinished(connection)
-            }
-            accepted = listener.accept() => ServeEvent::Accepted(accepted),
-        };
-        let accepted = match event {
-            ServeEvent::Shutdown => break,
-            ServeEvent::ConnectionFinished(Some(Ok(()))) | ServeEvent::ConnectionFinished(None) => {
                 continue;
             }
-            ServeEvent::ConnectionFinished(Some(Err(error))) => {
-                result = Err(anyhow::Error::new(error));
-                break;
+            connection = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(error)) = connection {
+                    tracing::error!(%error, "Notary connection task failed");
+                    counter!("capture_notary_sessions_total", "mode" => "unknown", "outcome" => "connection_task_failed").increment(1);
+                }
+                continue;
             }
-            ServeEvent::Accepted(accepted) => accepted,
+            accepted = listener.accept() => accepted,
         };
         let (stream, _peer) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
-                result = Err(error).context("accepting Notary server connection");
-                break;
+                tracing::warn!(%error, "accepting Notary server connection failed; retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
             }
         };
         if let Err(error) = stream.set_nodelay(true) {

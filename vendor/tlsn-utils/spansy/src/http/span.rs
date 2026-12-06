@@ -44,14 +44,14 @@ pub fn parse_request<S: Store>(src: impl Into<View<S>>) -> Result<Request<S>, Pa
     let request_line_end = src
         .windows(2)
         .position(|w| w == b"\r\n")
-        .expect("request line should be terminated with CRLF");
+        .ok_or_else(|| ParseError("request line should be terminated with CRLF".to_owned()))?;
     let request_line_range = 0..request_line_end + 2;
 
     let headers: Vec<Header<S>> = headers
         .iter()
         .take_while(|h| *h != &httparse::EMPTY_HEADER)
         .map(|header| from_header(&view, &src, header))
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     // httparse allocates a new buffer to store the method for performance reasons,
     // so we have to search for the span in the source. This is quick as the method
@@ -59,7 +59,7 @@ pub fn parse_request<S: Store>(src: impl Into<View<S>>) -> Result<Request<S>, Pa
     let method_slice = src
         .windows(method.len())
         .find(|w| *w == method.as_bytes())
-        .expect("method should be present");
+        .ok_or_else(|| ParseError("method should be present".to_owned()))?;
     let method_range = get_range(&src, method_slice);
 
     let path_range = get_range(&src, path.as_bytes());
@@ -67,23 +67,23 @@ pub fn parse_request<S: Store>(src: impl Into<View<S>>) -> Result<Request<S>, Pa
     let method = Method {
         view: view
             .select(method_range)
-            .expect("method range should be valid")
+            .ok_or_else(|| ParseError("method range should be valid".to_owned()))?
             .try_into()
-            .expect("method should be valid UTF-8"),
+            .map_err(|_| ParseError("method should be valid UTF-8".to_owned()))?,
     };
     let target = Target {
         view: view
             .select(path_range)
-            .expect("path range should be valid")
+            .ok_or_else(|| ParseError("path range should be valid".to_owned()))?
             .try_into()
-            .expect("target should be valid UTF-8"),
+            .map_err(|_| ParseError("target should be valid UTF-8".to_owned()))?,
     };
     let request_line = RequestLine {
         view: view
             .select(request_line_range)
-            .expect("request line range should be valid")
+            .ok_or_else(|| ParseError("request line range should be valid".to_owned()))?
             .try_into()
-            .expect("request line should be valid UTF-8"),
+            .map_err(|_| ParseError("request line should be valid UTF-8".to_owned()))?,
         method,
         target,
     };
@@ -91,7 +91,7 @@ pub fn parse_request<S: Store>(src: impl Into<View<S>>) -> Result<Request<S>, Pa
     let mut request = Request {
         view: view
             .select(0..head_end)
-            .expect("head range should be valid"),
+            .ok_or_else(|| ParseError("head range should be valid".to_owned()))?,
         request: request_line,
         headers,
         body: None,
@@ -103,34 +103,11 @@ pub fn parse_request<S: Store>(src: impl Into<View<S>>) -> Result<Request<S>, Pa
         .map(|header| header.value.as_bytes())
         .unwrap_or(Cow::Borrowed(&[]));
 
-    match request_body_info(&request)? {
-        BodyInfo::ContentLength(len) => {
-            if len > 0 {
-                let range = head_end..head_end + len;
-
-                if range.end > src.len() {
-                    return Err(ParseError(format!(
-                        "body range {}..{} exceeds source {}",
-                        range.start,
-                        range.end,
-                        src.len()
-                    )));
-                }
-
-                request.body = Some(parse_body(&view, range.clone(), &content_type)?);
-                request.view = view
-                    .select(0..range.end)
-                    .expect("body range should be valid");
-            }
-        }
-        BodyInfo::Chunked => {
-            let (body, consumed) = parse_chunked_body(&view, head_end, &content_type)?;
-            request.body = Some(body);
-            request.view = view
-                .select(0..head_end + consumed)
-                .expect("chunked range should be valid");
-        }
-        BodyInfo::None => {}
+    if let Some((message, body)) =
+        parse_framed_body(&view, head_end, request_body_info(&request)?, &content_type)?
+    {
+        request.view = message;
+        request.body = Some(body);
     }
 
     Ok(request)
@@ -168,20 +145,20 @@ pub fn parse_response<S: Store>(src: impl Into<View<S>>) -> Result<Response<S>, 
     let status_line_end = src
         .windows(2)
         .position(|w| w == b"\r\n")
-        .expect("status line should be terminated with CRLF");
+        .ok_or_else(|| ParseError("status line should be terminated with CRLF".to_owned()))?;
     let status_line_range = 0..status_line_end + 2;
 
     let headers: Vec<Header<S>> = headers
         .iter()
         .take_while(|h| *h != &httparse::EMPTY_HEADER)
         .map(|header| from_header(&view, &src, header))
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     // httparse doesn't preserve the response code span, so we find it.
     let code_slice = src
         .windows(3)
         .find(|w| *w == code.as_bytes())
-        .expect("code should be present");
+        .ok_or_else(|| ParseError("code should be present".to_owned()))?;
     let code_range = get_range(&src, code_slice);
 
     let reason_range = get_range(&src, reason.as_bytes());
@@ -189,23 +166,23 @@ pub fn parse_response<S: Store>(src: impl Into<View<S>>) -> Result<Response<S>, 
     let code = Code {
         view: view
             .select(code_range)
-            .expect("code range should be valid")
+            .ok_or_else(|| ParseError("code range should be valid".to_owned()))?
             .try_into()
-            .expect("code should be valid UTF-8"),
+            .map_err(|_| ParseError("code should be valid UTF-8".to_owned()))?,
     };
     let reason = Reason {
         view: view
             .select(reason_range)
-            .expect("reason range should be valid")
+            .ok_or_else(|| ParseError("reason range should be valid".to_owned()))?
             .try_into()
-            .expect("reason should be valid UTF-8"),
+            .map_err(|_| ParseError("reason should be valid UTF-8".to_owned()))?,
     };
     let status = Status {
         view: view
             .select(status_line_range)
-            .expect("status line range should be valid")
+            .ok_or_else(|| ParseError("status line range should be valid".to_owned()))?
             .try_into()
-            .expect("status line should be valid UTF-8"),
+            .map_err(|_| ParseError("status line should be valid UTF-8".to_owned()))?,
         code,
         reason,
     };
@@ -213,7 +190,7 @@ pub fn parse_response<S: Store>(src: impl Into<View<S>>) -> Result<Response<S>, 
     let mut response = Response {
         view: view
             .select(0..head_end)
-            .expect("head range should be valid"),
+            .ok_or_else(|| ParseError("head range should be valid".to_owned()))?,
         status,
         headers,
         body: None,
@@ -225,34 +202,14 @@ pub fn parse_response<S: Store>(src: impl Into<View<S>>) -> Result<Response<S>, 
         .map(|header| header.value.as_bytes())
         .unwrap_or(Cow::Borrowed(&[]));
 
-    match response_body_info(&response)? {
-        BodyInfo::ContentLength(len) => {
-            if len > 0 {
-                let range = head_end..head_end + len;
-
-                if range.end > src.len() {
-                    return Err(ParseError(format!(
-                        "body range {}..{} exceeds source {}",
-                        range.start,
-                        range.end,
-                        src.len()
-                    )));
-                }
-
-                response.body = Some(parse_body(&view, range.clone(), &content_type)?);
-                response.view = view
-                    .select(0..range.end)
-                    .expect("body range should be valid");
-            }
-        }
-        BodyInfo::Chunked => {
-            let (body, consumed) = parse_chunked_body(&view, head_end, &content_type)?;
-            response.body = Some(body);
-            response.view = view
-                .select(0..head_end + consumed)
-                .expect("chunked range should be valid");
-        }
-        BodyInfo::None => {}
+    if let Some((message, body)) = parse_framed_body(
+        &view,
+        head_end,
+        response_body_info(&response)?,
+        &content_type,
+    )? {
+        response.view = message;
+        response.body = Some(body);
     }
 
     Ok(response)
@@ -265,14 +222,18 @@ fn get_range(src: &[u8], slice: &[u8]) -> Range<usize> {
 }
 
 /// Converts a `httparse::Header` to a `Header`.
-fn from_header<S: Store>(view: &View<S>, src: &[u8], header: &httparse::Header) -> Header<S> {
+fn from_header<S: Store>(
+    view: &View<S>,
+    src: &[u8],
+    header: &httparse::Header,
+) -> Result<Header<S>, ParseError> {
     let name_range = get_range(src, header.name.as_bytes());
     let value_range = get_range(src, header.value);
 
     let crlf_idx = src[value_range.end..]
         .windows(2)
         .position(|b| b == b"\r\n")
-        .expect("CRLF should be present in a valid header");
+        .ok_or_else(|| ParseError("CRLF should be present in a valid header".to_owned()))?;
 
     // Capture the entire header including trailing whitespace and the CRLF.
     let header_range = name_range.start..value_range.end + crlf_idx + 2;
@@ -280,22 +241,22 @@ fn from_header<S: Store>(view: &View<S>, src: &[u8], header: &httparse::Header) 
     let name = HeaderName {
         view: view
             .select(name_range)
-            .expect("header name range should be valid")
+            .ok_or_else(|| ParseError("header name range should be valid".to_owned()))?
             .try_into()
-            .expect("header name should be valid UTF-8"),
+            .map_err(|_| ParseError("header name should be valid UTF-8".to_owned()))?,
     };
     let value = HeaderValue {
         view: view
             .select(value_range)
-            .expect("header value range should be valid"),
+            .ok_or_else(|| ParseError("header value range should be valid".to_owned()))?,
     };
-    Header {
+    Ok(Header {
         view: view
             .select(header_range)
-            .expect("header range should be valid"),
+            .ok_or_else(|| ParseError("header range should be valid".to_owned()))?,
         name,
         value,
-    }
+    })
 }
 
 /// Information about how a body's length is determined.
@@ -351,7 +312,7 @@ fn response_body_info<S: Store>(response: &Response<S>) -> Result<BodyInfo, Pars
         .code
         .as_str()
         .parse::<usize>()
-        .expect("code should be valid")
+        .map_err(|_| ParseError("code should be valid".to_owned()))?
     {
         100..=199 | 204 | 304 => return Ok(BodyInfo::None),
         _ => {}
@@ -388,6 +349,36 @@ fn response_body_info<S: Store>(response: &Response<S>) -> Result<BodyInfo, Pars
     ))
 }
 
+/// Extends the header view to cover the exact bytes consumed by the body.
+fn parse_framed_body<S: Store>(
+    view: &View<S>,
+    head_end: usize,
+    framing: BodyInfo,
+    content_type: &[u8],
+) -> Result<Option<(View<S>, Body<S>)>, ParseError> {
+    let body = match framing {
+        BodyInfo::None | BodyInfo::ContentLength(0) => return Ok(None),
+        BodyInfo::ContentLength(len) => {
+            let end = head_end
+                .checked_add(len)
+                .ok_or_else(|| ParseError("body length overflow".to_owned()))?;
+            if end > view.len() {
+                return Err(ParseError(format!(
+                    "body range {head_end}..{end} exceeds source {}",
+                    view.len()
+                )));
+            }
+            parse_body(view, head_end..end, content_type)?
+        }
+        BodyInfo::Chunked => parse_chunked_body(view, head_end, content_type)?,
+    };
+    // The body view is a checked range of the same source, starting at head_end.
+    let message = view
+        .select(0..head_end + body.view.len())
+        .ok_or_else(|| ParseError("body range should be valid".to_owned()))?;
+    Ok(Some((message, body)))
+}
+
 /// Parses a request or response message body.
 fn parse_body<S: Store>(
     view: &View<S>,
@@ -396,7 +387,7 @@ fn parse_body<S: Store>(
 ) -> Result<Body<S>, ParseError> {
     let body_view = view
         .select(range.clone())
-        .expect("body range should be valid");
+        .ok_or_else(|| ParseError("body range should be valid".to_owned()))?;
 
     let content = if content_type.get(..16) == Some(b"application/json".as_slice()) {
         // Parse JSON directly from the body view - indices are automatically correct
@@ -415,28 +406,32 @@ fn parse_body<S: Store>(
 }
 
 /// Parses a chunked transfer-encoded body.
-///
-/// Returns the parsed body and the total number of bytes consumed.
 fn parse_chunked_body<S: Store>(
     view: &View<S>,
     start: usize,
     content_type: &[u8],
-) -> Result<(Body<S>, usize), ParseError> {
+) -> Result<Body<S>, ParseError> {
     let full_data = view.as_bytes();
-    let src = &full_data[start..];
+    let src = full_data
+        .get(start..)
+        .ok_or_else(|| ParseError("body start exceeds source".to_owned()))?;
     let mut pos = 0;
     let mut chunks = Vec::new();
-    let mut chunk_ranges: Vec<Range<usize>> = Vec::new();
 
     loop {
         // Find CRLF after chunk size
-        let size_end = src[pos..]
+        let remaining = src
+            .get(pos..)
+            .ok_or_else(|| ParseError("chunk exceeds source".to_owned()))?;
+        let size_end = remaining
             .windows(2)
             .position(|w| w == b"\r\n")
             .ok_or_else(|| ParseError("missing CRLF after chunk size".to_string()))?;
 
         // Parse chunk size (hex digits, ignoring chunk extensions)
-        let size_line = &src[pos..pos + size_end];
+        let size_line = remaining
+            .get(..size_end)
+            .ok_or_else(|| ParseError("chunk size exceeds source".to_owned()))?;
         let size_str = std::str::from_utf8(size_line)
             .map_err(|e| ParseError(format!("invalid chunk size encoding: {e}")))?;
         // Chunk extensions start with ';', take only the size part
@@ -444,7 +439,10 @@ fn parse_chunked_body<S: Store>(
         let chunk_size = usize::from_str_radix(size_part, 16)
             .map_err(|e| ParseError(format!("invalid chunk size: {e}")))?;
 
-        pos += size_end + 2; // skip size line and CRLF
+        pos = pos
+            .checked_add(size_end)
+            .and_then(|n| n.checked_add(2))
+            .ok_or_else(|| ParseError("chunk offset overflow".to_owned()))?;
 
         if chunk_size == 0 {
             // Last chunk - now parse trailers
@@ -452,17 +450,25 @@ fn parse_chunked_body<S: Store>(
         }
 
         // Record chunk data range (relative to view start)
-        let data_start = start + pos;
-        let data_end = data_start + chunk_size;
+        let data_start = start
+            .checked_add(pos)
+            .ok_or_else(|| ParseError("chunk offset overflow".to_owned()))?;
+        let data_end = data_start
+            .checked_add(chunk_size)
+            .ok_or_else(|| ParseError("chunk length overflow".to_owned()))?;
+        if data_end > full_data.len() {
+            return Err(ParseError("chunk exceeds source".to_owned()));
+        }
 
         chunks.push(Chunk {
             view: view
                 .select(data_start..data_end)
-                .expect("chunk range should be valid"),
+                .ok_or_else(|| ParseError("chunk range should be valid".to_owned()))?,
         });
-        chunk_ranges.push(data_start..data_end);
 
-        pos += chunk_size;
+        pos = pos
+            .checked_add(chunk_size)
+            .ok_or_else(|| ParseError("chunk length overflow".to_owned()))?;
 
         // Skip trailing CRLF after chunk data
         if src.get(pos..pos + 2) != Some(b"\r\n") {
@@ -472,8 +478,13 @@ fn parse_chunked_body<S: Store>(
     }
 
     // Parse trailers (headers after last chunk)
-    let (trailers, trailers_len) = parse_trailers(view, start + pos)?;
-    pos += trailers_len;
+    let trailer_start = start
+        .checked_add(pos)
+        .ok_or_else(|| ParseError("trailer offset overflow".to_owned()))?;
+    let (trailers, trailers_len) = parse_trailers(view, trailer_start)?;
+    pos = pos
+        .checked_add(trailers_len)
+        .ok_or_else(|| ParseError("trailer length overflow".to_owned()))?;
 
     // Parse body content from assembled data
     let content =
@@ -495,14 +506,19 @@ fn parse_chunked_body<S: Store>(
     // Body view covers the full raw chunked section (including metadata)
     let body = Body {
         view: view
-            .select(start..start + pos)
-            .expect("body range should be valid"),
+            .select(
+                start
+                    ..start
+                        .checked_add(pos)
+                        .ok_or_else(|| ParseError("body length overflow".to_owned()))?,
+            )
+            .ok_or_else(|| ParseError("body range should be valid".to_owned()))?,
         content,
         chunks: Some(chunks),
         trailers,
     };
 
-    Ok((body, pos))
+    Ok(body)
 }
 
 /// Parses trailer headers after a chunked body.
@@ -513,7 +529,9 @@ fn parse_trailers<S: Store>(
     start: usize,
 ) -> Result<(Vec<Header<S>>, usize), ParseError> {
     let full_data = view.as_bytes();
-    let src = &full_data[start..];
+    let src = full_data
+        .get(start..)
+        .ok_or_else(|| ParseError("body start exceeds source".to_owned()))?;
     let mut trailers = Vec::new();
     let mut pos = 0;
 
@@ -525,12 +543,17 @@ fn parse_trailers<S: Store>(
         }
 
         // Find the end of this header line
-        let line_end = src[pos..]
+        let remaining = src
+            .get(pos..)
+            .ok_or_else(|| ParseError("trailer exceeds source".to_owned()))?;
+        let line_end = remaining
             .windows(2)
             .position(|w| w == b"\r\n")
             .ok_or_else(|| ParseError("missing CRLF in trailer".to_string()))?;
 
-        let line = &src[pos..pos + line_end];
+        let line = remaining
+            .get(..line_end)
+            .ok_or_else(|| ParseError("trailer exceeds source".to_owned()))?;
 
         // Find the colon separator
         let colon_pos = line
@@ -547,7 +570,9 @@ fn parse_trailers<S: Store>(
         }
 
         // Compute ranges relative to the full view
-        let base = start + pos;
+        let base = start
+            .checked_add(pos)
+            .ok_or_else(|| ParseError("trailer offset overflow".to_owned()))?;
         let name_range = base..base + colon_pos;
         let value_range = base + value_start..base + line_end;
         let header_range = base..base + line_end + 2;
@@ -555,24 +580,27 @@ fn parse_trailers<S: Store>(
         let name = HeaderName {
             view: view
                 .select(name_range)
-                .expect("trailer name range should be valid")
+                .ok_or_else(|| ParseError("trailer name range should be valid".to_owned()))?
                 .try_into()
-                .expect("trailer name should be valid UTF-8"),
+                .map_err(|_| ParseError("trailer name should be valid UTF-8".to_owned()))?,
         };
         let value = HeaderValue {
             view: view
                 .select(value_range)
-                .expect("trailer value range should be valid"),
+                .ok_or_else(|| ParseError("trailer value range should be valid".to_owned()))?,
         };
         trailers.push(Header {
             view: view
                 .select(header_range)
-                .expect("trailer range should be valid"),
+                .ok_or_else(|| ParseError("trailer range should be valid".to_owned()))?,
             name,
             value,
         });
 
-        pos += line_end + 2;
+        pos = pos
+            .checked_add(line_end)
+            .and_then(|n| n.checked_add(2))
+            .ok_or_else(|| ParseError("trailer length overflow".to_owned()))?;
     }
 
     Ok((trailers, pos))
@@ -582,6 +610,25 @@ fn parse_trailers<S: Store>(
 mod tests {
     use super::*;
     use crate::Span;
+
+    #[test]
+    fn malformed_http_returns_errors_without_panicking() {
+        let requests: &[&[u8]] = &[
+            b"POST / HTTP/1.1\nHost: example.com\n\n",
+            b"POST / HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\na",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n100\r\na\r\n",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\xff: x\r\n\r\n",
+        ];
+        for bytes in requests {
+            assert!(parse_request(View::new(bytes::Bytes::copy_from_slice(bytes))).is_err());
+        }
+        assert!(
+            parse_response(View::new(bytes::Bytes::from_static(
+                b"HTTP/1.1 200 OK\nContent-Length: 1\n\nx",
+            )))
+            .is_err()
+        );
+    }
 
     const TEST_REQUEST: &[u8] = b"\
                         GET /home.html HTTP/1.1\r\n\
