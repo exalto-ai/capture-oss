@@ -2105,7 +2105,7 @@ fn verify_capture_value_with_provider(
     capture: &TraceEvidence,
     trusted_notary_key: &[u8],
     crypto_provider: &CryptoProvider,
-) -> Result<(TraceEvidenceManifest, String, String)> {
+) -> Result<()> {
     use tlsn::attestation::presentation::{Presentation, PresentationOutput};
 
     if capture.manifest.artifacts.evidence_sha256 != sha256_hex(&capture.evidence)
@@ -2153,11 +2153,7 @@ fn verify_capture_value_with_provider(
         bail!("capture HTTP artifacts do not match the authenticated presentation");
     }
     validate_disclosed_http_redactions(&capture.request_disclosed, &capture.response)?;
-    Ok((
-        capture.manifest.clone(),
-        String::from_utf8_lossy(&capture.request_disclosed).into_owned(),
-        String::from_utf8_lossy(&capture.response).into_owned(),
-    ))
+    Ok(())
 }
 
 /// Maximum length of a trace ID in bytes.
@@ -3936,10 +3932,11 @@ mod tests {
             &crypto_provider,
         )
         .unwrap();
-        let (manifest, request, response) =
-            verify_capture_value_with_provider(&capture, &trusted_public_key, &crypto_provider)
-                .unwrap();
-        assert_eq!(manifest.provider.host, SERVER_DOMAIN);
+        verify_capture_value_with_provider(&capture, &trusted_public_key, &crypto_provider)
+            .unwrap();
+        assert_eq!(capture.manifest.provider.host, SERVER_DOMAIN);
+        let request = std::str::from_utf8(&capture.request_disclosed).unwrap();
+        let response = std::str::from_utf8(&capture.response).unwrap();
         assert!(request.contains(r#""model":"fixture""#));
         let request_lower = request.to_ascii_lowercase();
         assert!(request_lower.contains("authorization"));

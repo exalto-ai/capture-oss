@@ -1,7 +1,5 @@
 //! Capture checkpoint notarization and offline-verifiable trace packages.
 
-use std::borrow::Cow;
-
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -12,12 +10,11 @@ use crate::{
     TraceEvidence, TraceEvidenceArtifacts, TraceEvidenceManifest, TraceEvidenceNotary,
     TraceEvidenceProvider, WITNESS_EVIDENCE_FORMAT,
     archive::{
-        EvidenceKind, TRACE_EVIDENCE_FORMAT, TracePackageArchiveEntries,
-        ValidatedTracePackageArchive, build_trace_package_archive_from_entries,
-        read_trace_package_archive,
+        EvidenceKind, TracePackageArchiveEntries, ValidatedTracePackageArchive,
+        build_trace_package_archive_from_entries, read_trace_package_archive,
     },
     configured_crypto_provider, make_trace_evidence,
-    normalize::{render_public_trace, verified_inference_from_capture},
+    normalize::{render_public_trace, verified_inference_from_capture_bytes},
     notarize_capture_checkpoint,
     public::NORMALIZER_VERSION,
     registry::{NotaryEndpoint, Registry},
@@ -138,26 +135,8 @@ pub(crate) fn build_trace_package_bytes_with_provider(
     trusted_notary_key: &[u8],
     crypto_provider: &CryptoProvider,
 ) -> Result<Vec<u8>> {
-    let (source, request, response) =
-        verify_capture_value_with_provider(capture, trusted_notary_key, crypto_provider)?;
-    let inference = verified_inference_from_capture(&source, &request, &response)?;
-    let trace = render_public_trace(&[inference])?;
-    let manifest = VerifiedTraceManifest {
-        format: TRACE_EVIDENCE_FORMAT.to_owned(),
-        normalizer_version: NORMALIZER_VERSION.to_owned(),
-        source,
-        trace_sha256: sha256_hex(&trace),
-    };
-
-    let manifest_json = serde_json::to_vec_pretty(&manifest)?;
-    build_trace_package_archive_from_entries(TracePackageArchiveEntries {
-        kind: EvidenceKind::Notarized,
-        evidence: &capture.evidence,
-        manifest_json: &manifest_json,
-        request_disclosed_http: &capture.request_disclosed,
-        response_disclosed_http: &capture.response,
-        trace_otlp_json: &trace,
-    })
+    verify_capture_value_with_provider(capture, trusted_notary_key, crypto_provider)?;
+    package_verified_capture(capture, EvidenceKind::Notarized)
 }
 
 /// Builds the canonical Witnessed `.llmtrace` for one completed exchange.
@@ -196,18 +175,30 @@ pub fn build_witnessed_trace_package_bytes(
         request_disclosed: exchange.request_disclosed().to_vec(),
         response: exchange.response_disclosed().to_vec(),
     };
-    let (source, request, response) = verify_witnessed_value(&capture, trusted_notary_key)?;
-    let inference = verified_inference_from_capture(&source, &request, &response)?;
-    let trace = render_public_trace(&[inference])?;
+    verify_witnessed_value(&capture, trusted_notary_key)?;
+    package_verified_capture(&capture, EvidenceKind::Witnessed)
+}
+
+fn render_capture_trace(capture: &TraceEvidence) -> Result<Vec<u8>> {
+    let inference = verified_inference_from_capture_bytes(
+        &capture.manifest,
+        &capture.request_disclosed,
+        &capture.response,
+    )?;
+    render_public_trace(&[inference])
+}
+
+fn package_verified_capture(capture: &TraceEvidence, kind: EvidenceKind) -> Result<Vec<u8>> {
+    let trace = render_capture_trace(capture)?;
     let manifest = VerifiedTraceManifest {
-        format: WITNESS_EVIDENCE_FORMAT.to_owned(),
+        format: kind.evidence_format().to_owned(),
         normalizer_version: NORMALIZER_VERSION.to_owned(),
-        source,
+        source: capture.manifest.clone(),
         trace_sha256: sha256_hex(&trace),
     };
     let manifest_json = serde_json::to_vec_pretty(&manifest)?;
     build_trace_package_archive_from_entries(TracePackageArchiveEntries {
-        kind: EvidenceKind::Witnessed,
+        kind,
         evidence: &capture.evidence,
         manifest_json: &manifest_json,
         request_disclosed_http: &capture.request_disclosed,
@@ -219,10 +210,7 @@ pub fn build_witnessed_trace_package_bytes(
 /// Verifies Witnessed source evidence: the receipt signature under the
 /// trusted key, its binding to the exact disclosed bytes, the provider
 /// identity and time, and the redaction contract.
-fn verify_witnessed_value<'a>(
-    capture: &'a TraceEvidence,
-    trusted_notary_key: &[u8],
-) -> Result<(TraceEvidenceManifest, Cow<'a, str>, Cow<'a, str>)> {
+fn verify_witnessed_value(capture: &TraceEvidence, trusted_notary_key: &[u8]) -> Result<()> {
     let manifest = &capture.manifest;
     if manifest.format != WITNESS_EVIDENCE_FORMAT {
         bail!("unsupported witnessed evidence format: {}", manifest.format);
@@ -253,11 +241,7 @@ fn verify_witnessed_value<'a>(
         bail!("capture timestamp does not match the witness receipt");
     }
     validate_disclosed_http_redactions(&capture.request_disclosed, &capture.response)?;
-    Ok((
-        manifest.clone(),
-        String::from_utf8_lossy(&capture.request_disclosed),
-        String::from_utf8_lossy(&capture.response),
-    ))
+    Ok(())
 }
 
 /// Resolves the embedded key against the supplied Registry and verifies the same
@@ -343,17 +327,14 @@ fn verify_trace_package_archive_with_provider(
     if capture.manifest.format != kind.evidence_format() {
         bail!("trace package source format does not match its evidence kind");
     }
-    let (source, request, response) = match kind {
+    match kind {
         EvidenceKind::Notarized => {
-            let (source, request, response) =
-                verify_capture_value_with_provider(&capture, trusted_notary_key, crypto_provider)?;
-            (source, Cow::Owned(request), Cow::Owned(response))
+            verify_capture_value_with_provider(&capture, trusted_notary_key, crypto_provider)?
         }
         EvidenceKind::Witnessed => verify_witnessed_value(&capture, trusted_notary_key)?,
-    };
-    let request_path = verified_request_path(&request)?;
-    let inference = verified_inference_from_capture(&source, &request, &response)?;
-    let expected = render_public_trace(&[inference])?;
+    }
+    let request_path = verified_request_path(&capture.request_disclosed)?;
+    let expected = render_capture_trace(&capture)?;
     let actual = files
         .remove("trace.otlp.json")
         .expect("validated archive contains canonical trace");
@@ -370,11 +351,13 @@ fn verify_trace_package_archive_with_provider(
     })
 }
 
-fn verified_request_path(request: &str) -> Result<String> {
+fn verified_request_path(request: &[u8]) -> Result<String> {
     let start_line = request
-        .lines()
+        .split(|&byte| byte == b'\n')
         .next()
+        .filter(|line| !line.is_empty())
         .context("verified provider request has no start line")?;
+    let start_line = std::str::from_utf8(start_line)?;
     let mut fields = start_line.split_ascii_whitespace();
     let _method = fields
         .next()

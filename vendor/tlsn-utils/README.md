@@ -34,7 +34,9 @@ The workspace `Cargo.toml` redirects the git dependency to this path with a
    headers, body lengths, chunk framing, and trailer names now return
    `ParseError` instead of panicking or wrapping an offset. The notary parses
    these bytes in Witnessed sessions, so a panic could terminate its serving
-   task. Valid HTTP spans and their ranges are unchanged.
+   task. Valid HTTP spans and their ranges are unchanged. Framing inspection
+   also rejects duplicate `Content-Length` or `Transfer-Encoding` fields and
+   messages containing both, preventing the first header from silently winning.
 
 Parser unit tests covering long escape-dense strings, `\uXXXX` escapes, span
 stability, and the nesting boundary live in `spansy/src/json/span.rs`.

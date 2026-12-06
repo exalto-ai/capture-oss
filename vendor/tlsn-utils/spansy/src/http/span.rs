@@ -269,35 +269,50 @@ enum BodyInfo {
     None,
 }
 
-/// Determines body information for a request according to RFC 9112, section 6.
-fn request_body_info<S: Store>(request: &Request<S>) -> Result<BodyInfo, ParseError> {
-    // The presence of a message body in a request is signaled by a Content-Length
-    // or Transfer-Encoding header field.
-
-    // If a message is received with both a Transfer-Encoding and a Content-Length
-    // header field, the Transfer-Encoding overrides the Content-Length
-    if let Some(h) = request.headers_with_name("Transfer-Encoding").next() {
-        if h.value.as_bytes().eq_ignore_ascii_case(b"chunked") {
-            return Ok(BodyInfo::Chunked);
+/// Parses explicit framing once for both requests and responses. Duplicate or
+/// competing framing fields are ambiguous even when the first one is valid.
+fn explicit_body_info<S: Store>(headers: &[Header<S>]) -> Result<Option<BodyInfo>, ParseError> {
+    let mut transfer_encoding = None;
+    let mut content_length = None;
+    for header in headers {
+        if header
+            .name
+            .as_str()
+            .eq_ignore_ascii_case("Transfer-Encoding")
+        {
+            if transfer_encoding.replace(header.value.as_bytes()).is_some() {
+                return Err(ParseError("duplicate Transfer-Encoding".to_owned()));
+            }
+        } else if header.name.as_str().eq_ignore_ascii_case("Content-Length") {
+            if content_length.replace(header.value.as_bytes()).is_some() {
+                return Err(ParseError("duplicate Content-Length".to_owned()));
+            }
+        }
+    }
+    if transfer_encoding.is_some() && content_length.is_some() {
+        return Err(ParseError("conflicting HTTP body framing".to_owned()));
+    }
+    if let Some(value) = transfer_encoding {
+        if value.eq_ignore_ascii_case(b"chunked") {
+            return Ok(Some(BodyInfo::Chunked));
         }
         return Err(ParseError(format!(
             "unsupported Transfer-Encoding: {:?}",
-            String::from_utf8_lossy(&h.value.as_bytes())
+            value
         )));
     }
-
-    if let Some(h) = request.headers_with_name("Content-Length").next() {
-        // If a valid Content-Length header field is present without Transfer-Encoding,
-        // its decimal value defines the expected message body length in octets.
-        let len = std::str::from_utf8(&h.value.as_bytes())?
+    if let Some(value) = content_length {
+        let len = std::str::from_utf8(&value)?
             .parse::<usize>()
             .map_err(|err| ParseError(format!("failed to parse Content-Length value: {err}")))?;
-        return Ok(BodyInfo::ContentLength(len));
+        return Ok(Some(BodyInfo::ContentLength(len)));
     }
+    Ok(None)
+}
 
-    // If this is a request message and none of the above are true, then the message
-    // body length is zero
-    Ok(BodyInfo::None)
+/// Determines body information for a request according to RFC 9112, section 6.
+fn request_body_info<S: Store>(request: &Request<S>) -> Result<BodyInfo, ParseError> {
+    Ok(explicit_body_info(&request.headers)?.unwrap_or(BodyInfo::None))
 }
 
 /// Determines body information for a response according to RFC 9112, section 6.
@@ -318,23 +333,8 @@ fn response_body_info<S: Store>(response: &Response<S>) -> Result<BodyInfo, Pars
         _ => {}
     }
 
-    if let Some(h) = response.headers_with_name("Transfer-Encoding").next() {
-        if h.value.as_bytes().eq_ignore_ascii_case(b"chunked") {
-            return Ok(BodyInfo::Chunked);
-        }
-        return Err(ParseError(format!(
-            "unsupported Transfer-Encoding: {:?}",
-            String::from_utf8_lossy(&h.value.as_bytes())
-        )));
-    }
-
-    if let Some(h) = response.headers_with_name("Content-Length").next() {
-        // If a valid Content-Length header field is present without Transfer-Encoding,
-        // its decimal value defines the expected message body length in octets.
-        let len = std::str::from_utf8(&h.value.as_bytes())?
-            .parse::<usize>()
-            .map_err(|err| ParseError(format!("failed to parse Content-Length value: {err}")))?;
-        return Ok(BodyInfo::ContentLength(len));
+    if let Some(info) = explicit_body_info(&response.headers)? {
+        return Ok(info);
     }
 
     // If this is a response message and none of the above are true, then there is
@@ -628,6 +628,20 @@ mod tests {
             )))
             .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_ambiguous_body_framing() {
+        for headers in [
+            "Transfer-Encoding: chunked\r\nContent-Length: 2\r\n",
+            "Content-Length: 2\r\nContent-Length: 2\r\n",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        ] {
+            let request = format!("POST / HTTP/1.1\r\n{headers}\r\n2\r\n{{}}\r\n0\r\n\r\n");
+            let response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n2\r\n{{}}\r\n0\r\n\r\n");
+            assert!(parse_request(View::new(bytes::Bytes::from(request))).is_err());
+            assert!(parse_response(View::new(bytes::Bytes::from(response))).is_err());
+        }
     }
 
     const TEST_REQUEST: &[u8] = b"\

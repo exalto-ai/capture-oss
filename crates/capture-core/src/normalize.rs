@@ -35,12 +35,11 @@ pub struct VerifiedInference {
     pub finish_reasons: Vec<String>,
 }
 
-/// Parse a provider exchange only after `verify_capture` has authenticated its
-/// disclosed request and response bytes.
-pub fn verified_inference_from_capture(
+/// Normalize the authenticated wire bytes without changing chunk offsets.
+pub fn verified_inference_from_capture_bytes(
     manifest: &TraceEvidenceManifest,
-    request: &str,
-    response: &str,
+    request: &[u8],
+    response: &[u8],
 ) -> Result<VerifiedInference> {
     let (request_line, request_body) = http_body(request, "request")?;
     let (_, response_body) = http_body(response, "response")?;
@@ -241,33 +240,41 @@ fn parse_anthropic(
     })
 }
 
-fn http_body<'a>(message: &'a str, name: &str) -> Result<(&'a str, Cow<'a, str>)> {
-    let (head, body) = message
-        .split_once("\r\n\r\n")
-        .or_else(|| message.split_once("\n\n"))
+fn http_body<'a>(message: &'a [u8], name: &str) -> Result<(&'a str, Cow<'a, str>)> {
+    let header_end = message
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| anyhow!("captured {name} is not an HTTP message"))?;
-    let line = head
-        .lines()
+    let head = std::str::from_utf8(&message[..header_end])
+        .with_context(|| format!("captured {name} has non-UTF-8 headers"))?;
+    let mut lines = head.lines();
+    let line = lines
         .next()
         .ok_or_else(|| anyhow!("captured {name} has no start line"))?;
-    let chunked = head.lines().any(|line| {
-        line.split_once(':').is_some_and(|(header, value)| {
+    let mut framing = lines
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(header, _)| {
             header.eq_ignore_ascii_case("transfer-encoding")
-                && value.trim().eq_ignore_ascii_case("chunked")
-        })
+                || header.eq_ignore_ascii_case("content-length")
+        });
+    let chunked = framing.next().is_some_and(|(header, value)| {
+        header.eq_ignore_ascii_case("transfer-encoding")
+            && value.trim().eq_ignore_ascii_case("chunked")
     });
-    Ok((
-        line,
-        if chunked {
-            Cow::Owned(decode_chunked_http_body(body, name)?)
-        } else {
-            Cow::Borrowed(body)
-        },
-    ))
+    ensure!(
+        framing.next().is_none(),
+        "captured {name} has ambiguous HTTP body framing"
+    );
+    let body = &message[header_end + 4..];
+    let body = if chunked {
+        Cow::Owned(String::from_utf8(decode_chunked_http_body(body, name)?)?)
+    } else {
+        Cow::Borrowed(std::str::from_utf8(body)?)
+    };
+    Ok((line, body))
 }
 
-fn decode_chunked_http_body(body: &str, name: &str) -> Result<String> {
-    let bytes = body.as_bytes();
+fn decode_chunked_http_body(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     let mut offset = 0;
     let mut decoded = Vec::new();
     let allow_eof_after_complete_chunk = name == "response";
@@ -278,18 +285,12 @@ fn decode_chunked_http_body(body: &str, name: &str) -> Result<String> {
         let remainder = &bytes[offset..];
         let line_end = remainder
             .windows(2)
-            .position(|window| window == b"\r\n")
-            .or_else(|| remainder.iter().position(|byte| *byte == b'\n'))
+            .position(|w| w == b"\r\n")
             .ok_or_else(|| anyhow!("chunked {name} body has no chunk length"))?;
         let line = std::str::from_utf8(&remainder[..line_end])?;
         let size = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16)
             .with_context(|| format!("chunked {name} body has an invalid chunk length"))?;
-        let ending_len = if remainder.get(line_end..line_end + 2) == Some(b"\r\n") {
-            2
-        } else {
-            1
-        };
-        offset += line_end + ending_len;
+        offset += line_end + 2;
         if size == 0 {
             validate_chunked_trailer(&bytes[offset..], name)?;
             break;
@@ -304,15 +305,28 @@ fn decode_chunked_http_body(body: &str, name: &str) -> Result<String> {
         offset = end;
         if bytes.get(offset..offset + 2) == Some(b"\r\n") {
             offset += 2;
-        } else if bytes.get(offset) == Some(&b'\n') {
-            offset += 1;
         } else if allow_eof_after_complete_chunk && offset == bytes.len() {
             break;
         } else {
             bail!("chunked {name} body is missing a chunk terminator");
         }
     }
-    String::from_utf8(decoded).context("chunked provider body is not UTF-8")
+    Ok(decoded)
+}
+
+#[cfg(test)]
+mod wire_chunk_tests {
+    use super::*;
+
+    #[test]
+    fn utf8_split_across_chunks_is_decoded_after_reassembly() {
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n".to_vec();
+        wire.extend_from_slice(&[0xf0, 0x9f]);
+        wire.extend_from_slice(b"\r\n2\r\n");
+        wire.extend_from_slice(&[0x98, 0x80]);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(http_body(&wire, "response").unwrap().1, "😀");
+    }
 }
 
 fn validate_chunked_trailer(bytes: &[u8], name: &str) -> Result<()> {
@@ -826,6 +840,14 @@ fn optional_u64(value: &Value, key: &str) -> Result<Option<u64>> {
 mod tests {
     use super::*;
     use crate::{TraceEvidenceArtifacts, TraceEvidenceNotary, TraceEvidenceProvider};
+
+    fn verified_inference_from_capture(
+        manifest: &TraceEvidenceManifest,
+        request: &str,
+        response: &str,
+    ) -> Result<VerifiedInference> {
+        verified_inference_from_capture_bytes(manifest, request.as_bytes(), response.as_bytes())
+    }
 
     fn manifest(provider: &str) -> TraceEvidenceManifest {
         TraceEvidenceManifest {
