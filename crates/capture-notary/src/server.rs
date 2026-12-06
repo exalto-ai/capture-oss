@@ -44,6 +44,10 @@ use crate::{
 #[cfg(any(test, feature = "test-support"))]
 use crate::{AdmissionGrant, SessionLifecycle};
 
+/// How long sessions stopped at the end of the shutdown grace period have to
+/// record their outcomes before they are aborted.
+const SESSION_STOP_DEADLINE: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy)]
 struct LocalSessionLimits {
     session_timeout: Duration,
@@ -508,26 +512,36 @@ pub async fn serve_on_listener(
         }));
     }
 
-    let _ = connection_stop.send(true);
-    let _ = internal_stop.send(true);
-    let drain = async {
-        while let Some(connection) = connections.join_next().await {
-            if let Err(error) = connection {
-                tracing::error!(%error, "Notary connection task failed");
-                if result.is_ok() {
-                    result = Err(anyhow::Error::new(error));
-                }
-            }
-        }
-    };
-    if timeout(shutdown_grace, drain).await.is_err() {
-        tracing::error!(
+    // Refuse new connections, so a proxy routes them elsewhere, and let the
+    // sessions already running finish within the grace period. Only those
+    // still running after it are stopped, as service failures.
+    drop(listener);
+    if timeout(
+        shutdown_grace,
+        join_connections(&mut connections, &mut result),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!(
             grace_seconds = shutdown_grace.as_secs(),
-            "Notary connection drain exceeded its shutdown deadline"
+            sessions = connections.len(),
+            "Notary sessions outlasted the shutdown grace period; stopping them"
         );
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
+        let _ = connection_stop.send(true);
+        if timeout(
+            SESSION_STOP_DEADLINE,
+            join_connections(&mut connections, &mut result),
+        )
+        .await
+        .is_err()
+        {
+            tracing::error!("Notary sessions ignored shutdown; aborting them");
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        }
     }
+    let _ = internal_stop.send(true);
     if let Some(metrics_task) = metrics_task {
         match metrics_task.await {
             Ok(Ok(())) => {}
@@ -905,6 +919,17 @@ async fn handle_connection(task: ConnectionTask) {
     drop(session_permit);
     gauge!("capture_notary_active_sessions", "mode" => session_mode_label(mode))
         .set((max_concurrent_sessions - session_budgets.available_permits(mode)) as f64);
+}
+
+async fn join_connections(connections: &mut JoinSet<()>, result: &mut Result<()>) {
+    while let Some(connection) = connections.join_next().await {
+        if let Err(error) = connection {
+            tracing::error!(%error, "Notary connection task failed");
+            if result.is_ok() {
+                *result = Err(anyhow::Error::new(error));
+            }
+        }
+    }
 }
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -1356,7 +1381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn injected_shutdown_finishes_active_sessions_as_service_failures() {
+    async fn injected_shutdown_drains_active_sessions_for_the_grace_period() {
         let (_directory, config) = test_server_config();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1377,8 +1402,14 @@ mod tests {
         client.read_exact(&mut admission).await.unwrap();
         assert_eq!(admission, [1]);
 
+        // The test config's grace period is one second: until then the
+        // session keeps running and new connections are refused.
         shutdown_sender.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), server)
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(outcomes.lock().unwrap().is_empty());
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+
+        tokio::time::timeout(Duration::from_secs(3), server)
             .await
             .expect("active session ignored shutdown")
             .expect("server task panicked")

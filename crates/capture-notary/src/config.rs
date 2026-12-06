@@ -168,7 +168,9 @@ pub struct CaptureNotaryServeArgs {
     )]
     pub session_timeout_secs: u64,
 
-    /// Maximum time to drain tracked connections after shutdown begins.
+    /// How long sessions already running may finish after shutdown begins.
+    /// Shutdown refuses new connections at once and stops the sessions still
+    /// running after this, as service failures.
     #[arg(long, env = "CAPTURE_NOTARY_SHUTDOWN_GRACE_SECS", default_value_t = 15)]
     pub shutdown_grace_secs: u64,
 
