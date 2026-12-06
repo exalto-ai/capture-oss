@@ -1320,7 +1320,8 @@ async fn notarize_capture_checkpoint_within(
     let liveness = SessionLiveness::new();
     liveness
         .guard(deadlines, async {
-            let socket = connect_notary(notary, NOTARY_MODE_NOTARIZATION, admission_value).await?;
+            let socket =
+                connect_sealing_notary(notary, admission_value, SEAL_ADMISSION_RETRY).await?;
             let mut socket = liveness.observe(socket);
             let request = NotarizationSessionRequest {
                 receipt: checkpoint.receipt.clone(),
@@ -2365,6 +2366,67 @@ async fn connect_notary(
     }
 }
 
+/// How long a seal keeps trying to be admitted, and how long one attempt
+/// waits for the notary's answer. A hosted notary's proxy routes each
+/// connection by approximate load, so a seal can reach a Machine that is
+/// already sealing or stopping while another is idle, or be held at the proxy
+/// without reaching one. The window stays well inside an admission ticket's
+/// lifetime.
+#[derive(Clone, Copy, Debug)]
+struct SealAdmissionRetry {
+    window: Duration,
+    attempt_timeout: Duration,
+}
+
+const SEAL_ADMISSION_RETRY: SealAdmissionRetry = SealAdmissionRetry {
+    window: Duration::from_secs(30),
+    attempt_timeout: Duration::from_secs(15),
+};
+
+/// Opens an admitted sealing session, retrying within the window when the
+/// notary is at its notarization capacity, or the connection closes or goes
+/// unanswered before the notary admits it. None of these started a session.
+async fn connect_sealing_notary(
+    notary: &NotaryEndpoint,
+    admission_value: Option<&str>,
+    retry: SealAdmissionRetry,
+) -> Result<NotaryIo> {
+    let started = tokio::time::Instant::now();
+    loop {
+        let attempt = tokio::time::timeout(
+            retry.attempt_timeout,
+            connect_notary(notary, NOTARY_MODE_NOTARIZATION, admission_value),
+        )
+        .await;
+        let error = match attempt {
+            Ok(Ok(socket)) => return Ok(socket),
+            Ok(Err(error)) if !retryable_before_admission(&error) => return Err(error),
+            Ok(Err(error)) => error,
+            Err(_) => anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                .context(format!("notary at {notary} did not answer admission")),
+        };
+        if started.elapsed() >= retry.window {
+            return Err(error);
+        }
+        let delay = rand::random_range(250..1_000);
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+}
+
+fn retryable_before_admission(error: &anyhow::Error) -> bool {
+    if let Some(admission) = notary_admission_error(error) {
+        return admission.rejection() == NotaryAdmissionRejection::NotarizationAtCapacity;
+    }
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            )
+        })
+    })
+}
+
 /// Check that a trusted notary endpoint accepts its configured transport.
 ///
 /// This opens only the TCP connection and, for `tls://` endpoints, completes
@@ -2655,6 +2717,95 @@ mod tests {
             admission.retry_after(),
             std::time::Duration::from_secs(NOTARY_CAPACITY_RETRY_AFTER_SECS)
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sealing_retries_capacity_rejections_and_closes_before_admission() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // A busy notary, one that closes before answering, one that never
+            // answers, then one that admits the session.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_notary_session_prelude(&mut socket).await.unwrap();
+            write_notary_admission(
+                &mut socket,
+                Err(NotaryAdmissionRejection::NotarizationAtCapacity),
+            )
+            .await
+            .unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_notary_session_prelude(&mut socket).await.unwrap();
+            drop(socket);
+            let (mut silent, _) = listener.accept().await.unwrap();
+            read_notary_session_prelude(&mut silent).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let prelude = read_notary_session_prelude(&mut socket).await.unwrap();
+            assert_eq!(prelude.mode(), NotarySessionMode::Notarization);
+            write_notary_admission(&mut socket, Ok(())).await.unwrap();
+            socket
+        });
+        let endpoint = NotaryEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            NotaryTransport::Tcp,
+        )
+        .unwrap();
+
+        connect_sealing_notary(
+            &endpoint,
+            None,
+            SealAdmissionRetry {
+                window: Duration::from_secs(30),
+                attempt_timeout: Duration::from_millis(500),
+            },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sealing_does_not_retry_policy_rejections_or_past_its_window() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for rejection in [
+                NotaryAdmissionRejection::AdmissionDenied,
+                NotaryAdmissionRejection::NotarizationAtCapacity,
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_notary_session_prelude(&mut socket).await.unwrap();
+                write_notary_admission(&mut socket, Err(rejection))
+                    .await
+                    .unwrap();
+            }
+        });
+        let endpoint = NotaryEndpoint::new(
+            address.ip().to_string(),
+            address.port(),
+            NotaryTransport::Tcp,
+        )
+        .unwrap();
+
+        for expected in [
+            NotaryAdmissionRejection::AdmissionDenied,
+            NotaryAdmissionRejection::NotarizationAtCapacity,
+        ] {
+            let retry = SealAdmissionRetry {
+                window: Duration::ZERO,
+                attempt_timeout: Duration::from_secs(5),
+            };
+            let error = connect_sealing_notary(&endpoint, None, retry)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                notary_admission_error(&error).unwrap().rejection(),
+                expected
+            );
+        }
         server.await.unwrap();
     }
 
