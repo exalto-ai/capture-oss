@@ -140,24 +140,36 @@ pub fn validate_public_trace_package_with_context_and_force(
         )
     })?;
 
-    let (request_head, request_body) = split_http(request, PublicPackageLocation::RequestHeaders)?;
-    let (response_head, response_body) =
-        split_http(response, PublicPackageLocation::ResponseHeaders)?;
-    scan_request_target(request_head)?;
-    scan_public_bytes(request_head, PublicPackageLocation::RequestHeaders)?;
-    scan_public_bytes(response_head, PublicPackageLocation::ResponseHeaders)?;
-    scan_body(
-        request_body,
-        PublicPackageLocation::RequestBody,
-        context,
-        &mut scan,
-    )?;
-    scan_body(
-        response_body,
-        PublicPackageLocation::ResponseBody,
-        context,
-        &mut scan,
-    )?;
+    for (message, name, headers, body) in [
+        (
+            request,
+            "request",
+            PublicPackageLocation::RequestHeaders,
+            PublicPackageLocation::RequestBody,
+        ),
+        (
+            response,
+            "response",
+            PublicPackageLocation::ResponseHeaders,
+            PublicPackageLocation::ResponseBody,
+        ),
+    ] {
+        let (head, entity) = crate::normalize::http_body(message, name, |metadata| {
+            // Chunk extensions and trailers remain visible in the downloadable archive.
+            scan_public_bytes(metadata, body)?;
+            Ok(scan_entropy_tokens(metadata, None, false, body, &mut scan)?)
+        })
+        .map_err(|error| {
+            error
+                .downcast::<PublicPackageSafetyError>()
+                .unwrap_or_else(|_| PublicPackageSafetyError::new("http_invalid", body))
+        })?;
+        if headers == PublicPackageLocation::RequestHeaders {
+            scan_request_target(head)?;
+        }
+        scan_public_bytes(head, headers)?;
+        scan_body(&entity, body, context, &mut scan)?;
+    }
 
     let archive_manifest = serde_json::to_vec(&archive.manifest).map_err(|_| {
         PublicPackageSafetyError::new("archive_invalid", PublicPackageLocation::Archive)
@@ -194,24 +206,6 @@ pub fn validate_public_trace_package_with_context_and_force(
         version: PUBLIC_PACKAGE_SAFETY_VERSION,
         high_entropy_override_applied: scan.high_entropy_override_applied,
     })
-}
-
-fn split_http(
-    bytes: &[u8],
-    location: PublicPackageLocation,
-) -> Result<(&[u8], &[u8]), PublicPackageSafetyError> {
-    let final_message = if location == PublicPackageLocation::ResponseHeaders {
-        crate::final_http_response(bytes, |_| Ok(()))
-            .map_err(|_| PublicPackageSafetyError::new("http_invalid", location))?
-    } else {
-        bytes
-    };
-    let prefix = bytes.len() - final_message.len();
-    let boundary = final_message
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| PublicPackageSafetyError::new("http_invalid", location))?;
-    Ok(bytes.split_at(prefix + boundary + 4))
 }
 
 fn scan_request_target(head: &[u8]) -> Result<(), PublicPackageSafetyError> {
@@ -252,13 +246,12 @@ fn scan_body(
     {
         return Ok(());
     }
-    if serde_json::from_slice::<serde_json::Value>(bytes).is_ok() {
-        scan_json_with_context(bytes, location, Some(context), scan)
+    scan_public_bytes(bytes, location)?;
+    if let Ok(value) = serde_json::from_slice(bytes) {
+        scan_json_with_context(&value, location, Some(context), scan)
+    } else if scan_sse_json(bytes, location, context, scan)? {
+        Ok(())
     } else {
-        scan_public_bytes(bytes, location)?;
-        if scan_sse_json(bytes, location, context, scan)? {
-            return Ok(());
-        }
         scan_entropy_tokens(bytes, None, false, location, scan)
     }
 }
@@ -296,10 +289,10 @@ fn scan_sse_json(
         if data == "[DONE]" {
             continue;
         }
-        if serde_json::from_str::<serde_json::Value>(data).is_err() {
+        let Ok(value) = serde_json::from_str(data) else {
             return Ok(false);
-        }
-        scan_json_with_context(data.as_bytes(), location, Some(context), scan)?;
+        };
+        scan_json_with_context(&value, location, Some(context), scan)?;
         saw_json = true;
     }
     Ok(saw_json)
@@ -310,19 +303,19 @@ fn scan_json(
     location: PublicPackageLocation,
     scan: &mut ScanState,
 ) -> Result<(), PublicPackageSafetyError> {
-    scan_json_with_context(bytes, location, None, scan)
+    let value = serde_json::from_slice(bytes)
+        .map_err(|_| PublicPackageSafetyError::new("public_json_invalid", location))?;
+    scan_json_with_context(&value, location, None, scan)
 }
 
 fn scan_json_with_context(
-    bytes: &[u8],
+    value: &serde_json::Value,
     location: PublicPackageLocation,
     context: Option<PublicPackageSafetyContext<'_>>,
     scan: &mut ScanState,
 ) -> Result<(), PublicPackageSafetyError> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| PublicPackageSafetyError::new("public_json_invalid", location))?;
     let mut traversal = JsonTraversal::default();
-    scan_json_value(&value, None, location, context, true, &mut traversal, scan)
+    scan_json_value(value, None, location, context, true, &mut traversal, scan)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1356,6 +1349,97 @@ mod tests {
                     .unwrap_err()
                     .code,
                 "high_entropy_value"
+            );
+        }
+    }
+
+    fn wire_package(request: &[u8], response: &[u8]) -> Vec<u8> {
+        package_of(
+            br#"{"format":"ucp/trace-evidence/v1"}"#,
+            request,
+            response,
+            b"{}",
+        )
+    }
+
+    fn chunked_message(head: &str, body: &str) -> Vec<u8> {
+        let mut wire = format!("{head}\r\nTransfer-Encoding: chunked\r\n\r\n").into_bytes();
+        for chunk in body.as_bytes().chunks(7) {
+            wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        wire
+    }
+
+    #[test]
+    fn chunked_json_and_sse_keep_provider_id_context() {
+        let id = "chatcmpl-7Qx9Za2Bc4De6Fg8Hi0Jk3Lm5Np";
+        let json = serde_json::json!({"id": id}).to_string();
+        for (context, body) in [
+            (
+                openai_context("/v1/chat/completions"),
+                format!("data: {json}\n\ndata: [DONE]\n\n"),
+            ),
+            (openrouter_chat_context(), json),
+        ] {
+            let request = chunked_message(&format!("POST {} HTTP/1.1", context.request_path), "{}");
+            let response =
+                chunked_message("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK", &body);
+            let package = wire_package(&request, &response);
+            assert!(
+                !validate_with(&package, context)
+                    .unwrap()
+                    .high_entropy_override_applied
+            );
+            assert_eq!(validate(&package).unwrap_err().code, "high_entropy_value");
+        }
+    }
+
+    #[test]
+    fn chunked_credential_fields_still_block_reviewed_sharing() {
+        let credential = r#"{"password":"example"}"#;
+        for (request_body, response_body, location) in [
+            (credential, "{}", PublicPackageLocation::RequestBody),
+            ("{}", credential, PublicPackageLocation::ResponseBody),
+        ] {
+            let request = chunked_message("POST /v1/responses HTTP/1.1", request_body);
+            let response = chunked_message("HTTP/1.1 200 OK", response_body);
+            let package = wire_package(&request, &response);
+            let error = validate_public_trace_package_with_context_and_force(
+                &package,
+                openai_context("/v1/responses"),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                PublicPackageSafetyError::new("credential_field", location)
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_metadata_is_scanned_and_invalid_framing_is_rejected() {
+        let opaque = "Q2xvdWRDcmVkZW50aWFsX0ZpeHR1cmVfMTIzNDU2Nzg5MC1hYmNkZWY=";
+        for (wire_body, expected) in [
+            (
+                format!("2;extra={opaque}\r\n{{}}\r\n0\r\n\r\n"),
+                "high_entropy_value",
+            ),
+            (
+                format!("2\r\n{{}}\r\n0\r\nExample: {opaque}\r\n\r\n"),
+                "high_entropy_value",
+            ),
+            ("2\r\n{".to_owned(), "http_invalid"),
+        ] {
+            let response =
+                format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{wire_body}");
+            let package = wire_package(b"POST / HTTP/1.1\r\n\r\n{}", response.as_bytes());
+            assert_eq!(
+                validate(&package).unwrap_err(),
+                PublicPackageSafetyError::new(expected, PublicPackageLocation::ResponseBody)
             );
         }
     }

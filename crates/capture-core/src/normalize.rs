@@ -41,29 +41,31 @@ pub fn verified_inference_from_capture_bytes(
     request: &[u8],
     response: &[u8],
 ) -> Result<VerifiedInference> {
-    let (request_line, request_body) = http_body(request, "request")?;
-    let (_, response_body) = http_body(
-        crate::final_http_response(response, |_| Ok(()))?,
-        "response",
-    )?;
+    let (request_head, request_body) = http_body(request, "request", |_| Ok(()))?;
+    let request_line = std::str::from_utf8(request_head)?
+        .lines()
+        .next()
+        .context("captured request has no start line")?;
+    let (_, response_body) = http_body(response, "response", |_| Ok(()))?;
+    let response_body = std::str::from_utf8(&response_body)?;
     let request: Value =
-        serde_json::from_str(&request_body).context("parsing provider request JSON")?;
+        serde_json::from_slice(&request_body).context("parsing provider request JSON")?;
     match manifest.provider.name.as_str() {
         "openai" | "deepseek" | "openrouter" | "gcp.gemini" => {
-            parse_openai_compatible(manifest, request_line, request, &response_body)
+            parse_openai_compatible(manifest, request_line, request, response_body)
         }
-        "anthropic" => parse_anthropic(manifest, request, &response_body),
+        "anthropic" => parse_anthropic(manifest, request, response_body),
         provider if provider == manifest.provider.host => {
             // API compatibility selects a parser, never a provider identity.
             // The authenticated path may include a gateway's base prefix.
             let path = request_line.split_whitespace().nth(1).unwrap_or("");
             let path = path.split('?').next().unwrap_or("");
             if path.ends_with("/messages") {
-                parse_anthropic(manifest, request, &response_body)
+                parse_anthropic(manifest, request, response_body)
             } else {
                 // For gateways, use the body shape so a base prefix containing
                 // `/responses` cannot misclassify a Chat Completions request.
-                parse_openai_compatible(manifest, "", request, &response_body)
+                parse_openai_compatible(manifest, "", request, response_body)
             }
         }
         provider => bail!("unsupported captured provider {provider}"),
@@ -243,17 +245,24 @@ fn parse_anthropic(
     })
 }
 
-fn http_body<'a>(message: &'a [u8], name: &str) -> Result<(&'a str, Cow<'a, str>)> {
-    let header_end = message
+/// Returns all wire headers (including informational responses) and the final entity body.
+pub(crate) fn http_body<'a>(
+    message: &'a [u8],
+    name: &str,
+    inspect_chunk_metadata: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<(&'a [u8], Cow<'a, [u8]>)> {
+    let final_message = if name == "response" {
+        crate::final_http_response(message, |_| Ok(()))?
+    } else {
+        message
+    };
+    let header_end = final_message
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| anyhow!("captured {name} is not an HTTP message"))?;
-    let head = std::str::from_utf8(&message[..header_end])
+    let head = std::str::from_utf8(&final_message[..header_end])
         .with_context(|| format!("captured {name} has non-UTF-8 headers"))?;
-    let mut lines = head.lines();
-    let line = lines
-        .next()
-        .ok_or_else(|| anyhow!("captured {name} has no start line"))?;
+    let lines = head.lines().skip(1);
     let mut framing = lines
         .filter_map(|line| line.split_once(':'))
         .filter(|(header, _)| {
@@ -268,18 +277,30 @@ fn http_body<'a>(message: &'a [u8], name: &str) -> Result<(&'a str, Cow<'a, str>
         framing.next().is_none(),
         "captured {name} has ambiguous HTTP body framing"
     );
-    let body = &message[header_end + 4..];
-    let body = if chunked {
-        Cow::Owned(String::from_utf8(decode_chunked_http_body(body, name)?)?)
+    let body = &final_message[header_end + 4..];
+    let headers = &message[..message.len() - body.len()];
+    let entity = if chunked {
+        let mut decoded = Vec::new();
+        visit_chunked_body(
+            body,
+            name,
+            |chunk| decoded.extend_from_slice(chunk),
+            inspect_chunk_metadata,
+        )?;
+        Cow::Owned(decoded)
     } else {
-        Cow::Borrowed(std::str::from_utf8(body)?)
+        Cow::Borrowed(body)
     };
-    Ok((line, body))
+    Ok((headers, entity))
 }
 
-pub(crate) fn decode_chunked_http_body(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
+pub(crate) fn visit_chunked_body(
+    bytes: &[u8],
+    name: &str,
+    mut visit_data: impl FnMut(&[u8]),
+    mut visit_metadata: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let mut offset = 0;
-    let mut decoded = Vec::new();
     let allow_eof_after_complete_chunk = name == "response";
     loop {
         if allow_eof_after_complete_chunk && offset == bytes.len() {
@@ -291,11 +312,17 @@ pub(crate) fn decode_chunked_http_body(bytes: &[u8], name: &str) -> Result<Vec<u
             .position(|w| w == b"\r\n")
             .ok_or_else(|| anyhow!("chunked {name} body has no chunk length"))?;
         let line = std::str::from_utf8(&remainder[..line_end])?;
-        let size = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16)
+        let size = if let Some((size, extension)) = line.split_once(';') {
+            visit_metadata(extension.as_bytes())?;
+            size
+        } else {
+            line
+        };
+        let size = usize::from_str_radix(size.trim(), 16)
             .with_context(|| format!("chunked {name} body has an invalid chunk length"))?;
         offset += line_end + 2;
         if size == 0 {
-            validate_chunked_trailer(&bytes[offset..], name)?;
+            validate_chunked_trailer(&bytes[offset..], name, visit_metadata)?;
             break;
         }
         let end = offset
@@ -304,7 +331,7 @@ pub(crate) fn decode_chunked_http_body(bytes: &[u8], name: &str) -> Result<Vec<u
         let chunk = bytes
             .get(offset..end)
             .ok_or_else(|| anyhow!("chunked {name} body ends inside a chunk"))?;
-        decoded.extend_from_slice(chunk);
+        visit_data(chunk);
         offset = end;
         if bytes.get(offset..offset + 2) == Some(b"\r\n") {
             offset += 2;
@@ -314,7 +341,7 @@ pub(crate) fn decode_chunked_http_body(bytes: &[u8], name: &str) -> Result<Vec<u
             bail!("chunked {name} body is missing a chunk terminator");
         }
     }
-    Ok(decoded)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -328,11 +355,18 @@ mod wire_chunk_tests {
         wire.extend_from_slice(b"\r\n2\r\n");
         wire.extend_from_slice(&[0x98, 0x80]);
         wire.extend_from_slice(b"\r\n0\r\n\r\n");
-        assert_eq!(http_body(&wire, "response").unwrap().1, "😀");
+        assert_eq!(
+            http_body(&wire, "response", |_| Ok(())).unwrap().1.as_ref(),
+            "😀".as_bytes()
+        );
     }
 }
 
-fn validate_chunked_trailer(bytes: &[u8], name: &str) -> Result<()> {
+fn validate_chunked_trailer(
+    bytes: &[u8],
+    name: &str,
+    mut visit_metadata: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let mut offset = 0;
     loop {
         let remainder = &bytes[offset..];
@@ -363,6 +397,7 @@ fn validate_chunked_trailer(bytes: &[u8], name: &str) -> Result<()> {
             !header.trim().is_empty(),
             "chunked {name} body has an invalid trailer field"
         );
+        visit_metadata(line)?;
     }
 }
 

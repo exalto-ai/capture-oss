@@ -7,7 +7,7 @@ use std::ops::Range;
 use anyhow::{Context, Result, ensure};
 use tlsn::rangeset::{ops::Set, set::RangeSet};
 
-use crate::{final_http_response, normalize::decode_chunked_http_body};
+use crate::{final_http_response, normalize::visit_chunked_body};
 
 pub(super) fn validate_request(bytes: &[u8], authenticated: &RangeSet<usize>) -> Result<()> {
     validate_message(bytes, authenticated, 0, Message::Request)
@@ -174,7 +174,7 @@ fn validate_message(
             "{label} content length does not match the body"
         ),
         Some(BodyFraming::Chunked) => {
-            decode_chunked_http_body(body, label)?;
+            visit_chunked_body(body, label, |_| {}, |_| Ok(()))?;
         }
         None if kind == Message::Request => {
             ensure!(body.is_empty(), "request body has no HTTP framing")
