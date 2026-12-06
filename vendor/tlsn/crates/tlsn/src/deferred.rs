@@ -6,6 +6,7 @@
 //! it asks a fresh verifier to accept a deferred proof.
 
 use mpz_common::Context;
+use rangeset::set::RangeSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tlsn_core::{
@@ -70,17 +71,19 @@ impl DeferredProverState {
         config: &ProveConfig,
         chunk_bytes: usize,
     ) -> Result<ProverOutput> {
-        self.prove_with_progress(ctx, config, chunk_bytes, &|_| {})
+        self.prove_with_progress(ctx, config, chunk_bytes, None, &|_| {})
             .await
     }
 
     /// Completes a private proof and reports authenticated transcript work as
-    /// each bounded batch and commitment finishes.
+    /// each bounded batch and commitment finishes. If supplied, also prove that
+    /// every byte in the two directional ranges is neither CR nor LF.
     pub async fn prove_with_progress(
         &self,
         ctx: &mut Context,
         config: &ProveConfig,
         chunk_bytes: usize,
+        no_crlf: Option<(&RangeSet<usize>, &RangeSet<usize>)>,
         progress: &(dyn Fn(DeferredProofProgress) + Send + Sync),
     ) -> Result<ProverOutput> {
         let sent_records = self.records.sent_records();
@@ -98,6 +101,7 @@ impl DeferredProverState {
             chunk_bytes,
             self.salt,
             progress,
+            no_crlf,
         )
         .await
     }
@@ -135,12 +139,14 @@ impl DeferredVerifierState {
     }
 
     /// Verifies a private proof over a fresh prover/verifier protocol context.
+    /// If supplied, check every byte in the two directional ranges for CR and LF.
     pub async fn verify(
         &self,
         ctx: &mut Context,
         request: &ProveRequest,
         server_name: Option<ServerName>,
         chunk_bytes: usize,
+        no_crlf: Option<(&RangeSet<usize>, &RangeSet<usize>)>,
     ) -> Result<VerifierOutput> {
         let transcript = PartialTranscript::new(self.records.sent_len(), self.records.recv_len());
         let ciphertext_sent = self.records.sent_ciphertext();
@@ -161,6 +167,7 @@ impl DeferredVerifierState {
             request,
             server_name,
             chunk_bytes,
+            no_crlf,
         )
         .await
     }
@@ -320,6 +327,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deferred_private_proof_uses_fresh_protocol_contexts() {
+        run_deferred_fixture(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delimiter_predicate_rejects_a_real_transcript_line_break() {
+        run_deferred_fixture(true).await;
+    }
+
+    async fn run_deferred_fixture(check_newline: bool) {
         let (prover_socket, verifier_socket) = tokio::io::duplex(2 << 23);
         let mut prover_session = Session::new(prover_socket.compat());
         let mut verifier_session = Session::new(verifier_socket.compat());
@@ -410,15 +426,44 @@ mod tests {
         tokio::spawn(fresh_prover_driver);
         tokio::spawn(fresh_verifier_driver);
 
+        let lf = deferred_prover
+            .transcript
+            .sent()
+            .iter()
+            .position(|b| *b == b'\n')
+            .unwrap();
+        let sent = rangeset::set::RangeSet::from(lf..lf + 1);
+        let recv = rangeset::set::RangeSet::default();
+        let no_crlf = check_newline.then_some((&sent, &recv));
         let (prover_output, verifier_output) = tokio::join!(
-            deferred_prover.prove(&mut prover_context, &config, 1024),
+            deferred_prover.prove_with_progress(
+                &mut prover_context,
+                &config,
+                1024,
+                no_crlf,
+                &|_| {}
+            ),
             deferred_verifier.verify(
                 &mut verifier_context,
                 &request,
                 Some(ServerName::Dns(SERVER_DOMAIN.try_into().unwrap())),
                 1024,
+                no_crlf,
             ),
         );
+        fresh_prover_handle.close();
+        fresh_verifier_handle.close();
+        if check_newline {
+            assert!(prover_output.is_err());
+            assert!(
+                verifier_output
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("HTTP line delimiter")
+            );
+            return;
+        }
         let prover_output = prover_output.unwrap();
         let verifier_output = verifier_output.unwrap();
         assert_eq!(
@@ -429,7 +474,5 @@ mod tests {
             verifier_output.transcript.is_none(),
             "the fresh verifier must not receive transcript plaintext"
         );
-        fresh_prover_handle.close();
-        fresh_verifier_handle.close();
     }
 }

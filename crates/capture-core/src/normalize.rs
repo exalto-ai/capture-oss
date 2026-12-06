@@ -42,7 +42,10 @@ pub fn verified_inference_from_capture_bytes(
     response: &[u8],
 ) -> Result<VerifiedInference> {
     let (request_line, request_body) = http_body(request, "request")?;
-    let (_, response_body) = http_body(response, "response")?;
+    let (_, response_body) = http_body(
+        crate::final_http_response(response, |_| Ok(()))?,
+        "response",
+    )?;
     let request: Value =
         serde_json::from_str(&request_body).context("parsing provider request JSON")?;
     match manifest.provider.name.as_str() {
@@ -274,7 +277,7 @@ fn http_body<'a>(message: &'a [u8], name: &str) -> Result<(&'a str, Cow<'a, str>
     Ok((line, body))
 }
 
-fn decode_chunked_http_body(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode_chunked_http_body(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     let mut offset = 0;
     let mut decoded = Vec::new();
     let allow_eof_after_complete_chunk = name == "response";

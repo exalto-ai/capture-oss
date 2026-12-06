@@ -422,18 +422,86 @@ enum FirstProxyEvent<'a, T> {
     ServerToProver(std::io::Result<()>, FusedProxyForward<'a>),
 }
 
-// A wire-budget failure is fatal; ordinary server transport failures retain
-// the existing half-close behavior so the prover can finish its transcript.
+// A closed response channel may still have a valid, complete TLS transcript.
 fn check_server_forward_result(result: std::io::Result<()>) -> Result<()> {
-    if let Err(err) = result {
-        if is_wire_limit_error(&err) {
-            return Err(Error::io()
-                .with_msg("proxy traffic forwarding failed")
-                .with_source(err));
+    match result {
+        Err(err) if !is_transport_gone(&err) => Err(Error::io()
+            .with_msg("proxy traffic forwarding failed")
+            .with_source(err)),
+        _ => Ok(()),
+    }
+}
+
+/// Count each successful upstream write, including short writes. The reader
+/// records the TLS stream for the final length and record-boundary checks.
+async fn forward_to_server(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    forwarded: &mut usize,
+) -> std::io::Result<()> {
+    let mut buf = [0; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
         }
-        debug!("server forwarding ended early: {err}");
+        let mut pending = &buf[..n];
+        while !pending.is_empty() {
+            match writer.write(pending).await {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    *forwarded += n;
+                    pending = &pending[n..];
+                }
+                Err(e) if is_transport_gone(&e) => {
+                    // TLS 1.2 AES-GCM close_notify occupies 31 wire bytes:
+                    // record header, explicit nonce, two alert bytes, tag.
+                    const ALERT_BYTES: usize = 5 + 8 + 2 + 16;
+                    let allowance = (ALERT_BYTES + 1).saturating_sub(pending.len());
+                    let rest = futures::io::copy(
+                        &mut reader.take(allowance as u64),
+                        &mut futures::io::sink(),
+                    )
+                    .await?;
+                    if pending.len() + rest as usize > ALERT_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "TLS data after provider close exceeds a shutdown alert",
+                        ));
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if let Err(e) = writer.close().await {
+        log_proxy_close_error("server", &e);
     }
     Ok(())
+}
+
+/// A peer can close after its final response, before the client's TLS alert
+/// arrives. Allow only a terminal TLS 1.2 alert to be partially or wholly
+/// unwritten. Locate it from the start of the TLS stream so payload bytes
+/// cannot be mistaken for a record header. Alerts contribute no application
+/// bytes to the receipt or deferred proof.
+fn validate_forwarded_prefix(sent: &[u8], forwarded: usize) -> Result<()> {
+    if sent.len() == forwarded {
+        return Ok(());
+    }
+    let mut start = 0;
+    while let Some(header) = sent.get(start..).and_then(|rest| rest.get(..5)) {
+        let end = start + 5 + u16::from_be_bytes([header[3], header[4]]) as usize;
+        if end > forwarded {
+            if header[..3] == [21, 3, 3] && end == sent.len() {
+                return Ok(());
+            }
+            break;
+        }
+        start = end;
+    }
+    Err(Error::user().with_msg("provider closed before the TLS request was forwarded"))
 }
 
 async fn finish_proxy<T>(
@@ -578,6 +646,7 @@ impl Verifier<state::CommitAccepted<Proxy>> {
         let VerifierProxyDeps { mut verifier, id } = deps;
 
         let mut sent_buf = Vec::new();
+        let mut forwarded = 0;
         let mut recv_buf = Vec::new();
         let remaining_wire_bytes = max_wire_bytes.map(|limit| Arc::new(AtomicUsize::new(limit)));
 
@@ -600,30 +669,11 @@ impl Verifier<state::CommitAccepted<Proxy>> {
             let mut server_reader =
                 InspectReader::new(server_read, &mut recv_buf, remaining_wire_bytes);
 
-            let p2s: ProxyForwardFuture<'_> = Box::pin(async {
-                // The server can close its read side while the prover is still
-                // finishing its half-close. Keep reading and recording the
-                // prover's bytes so both sides build the same sent transcript.
-                match futures::io::copy(&mut prover_reader, &mut server_write).await {
-                    Ok(_) => {
-                        if let Err(err) = server_write.close().await {
-                            log_proxy_close_error("server", &err);
-                        }
-                    }
-                    Err(err) if is_transport_gone(&err) => {
-                        debug!(
-                            "server write side is gone; recording remaining prover bytes: {err}"
-                        );
-                        // The destination is gone, but the remaining prover
-                        // bytes must still be read and recorded, and the prover
-                        // must be able to reach EOF.
-                        futures::io::copy(&mut prover_reader, &mut futures::io::sink()).await?;
-                        let _ = server_write.close().await;
-                    }
-                    Err(err) => return Err(err),
-                }
-                Ok::<(), std::io::Error>(())
-            });
+            let p2s: ProxyForwardFuture<'_> = Box::pin(forward_to_server(
+                &mut prover_reader,
+                &mut server_write,
+                &mut forwarded,
+            ));
             let s2p: ProxyForwardFuture<'_> = Box::pin(async {
                 let result = futures::io::copy(&mut server_reader, &mut prover_write).await;
                 if result.as_ref().is_err_and(is_wire_limit_error) {
@@ -640,6 +690,7 @@ impl Verifier<state::CommitAccepted<Proxy>> {
             prover_reader.first_read()
         };
 
+        validate_forwarded_prefix(&sent_buf, forwarded)?;
         info!("proxying TLS traffic finished");
 
         // If the prover goes away before forwarding a single byte there is no
@@ -940,6 +991,49 @@ mod tests {
             assert!(transcript.is_empty());
             assert!(forwarded.is_empty());
         }
+    }
+
+    #[test]
+    fn sent_transcript_ends_at_the_last_successful_upstream_write() {
+        use futures::io::{AllowStdIo, Cursor};
+        struct ShortWriter(Vec<u8>);
+        impl std::io::Write for ShortWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.0.is_empty() {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                let n = 3.min(buf.len());
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut forwarded = 0;
+        let mut writer = AllowStdIo::new(ShortWriter(Vec::new()));
+        futures::executor::block_on(forward_to_server(
+            &mut Cursor::new(b"ordinary test bytes"),
+            &mut writer,
+            &mut forwarded,
+        ))
+        .unwrap();
+        assert_eq!(forwarded, writer.get_ref().0.len());
+        assert_eq!(forwarded, 3);
+    }
+
+    #[test]
+    fn only_a_terminal_alert_may_be_undelivered() {
+        let app = [23, 3, 3, 0, 5, 21, 3, 3, 0, 0];
+        let alert = [21, 3, 3, 0, 2, 1, 0];
+        let stream = [app.as_slice(), &alert].concat();
+        for n in 0..=stream.len() {
+            assert_eq!(
+                validate_forwarded_prefix(&stream, n).is_ok(),
+                n >= app.len()
+            );
+        }
+        assert!(validate_forwarded_prefix(&stream[..stream.len() - 1], app.len()).is_err());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use futures::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use http::{HeaderMap, Method, Uri};
@@ -69,6 +69,10 @@ pub const WITNESS_EVIDENCE_FORMAT: &str = "ucp/witness-evidence/v1";
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
+
+mod header_redactions;
+mod http_disclosure;
+use header_redactions::HeaderRedactions;
 
 pub mod archive;
 pub mod normalize;
@@ -174,10 +178,10 @@ pub const MAX_NOTARY_ADMISSION_VALUE_BYTES: usize = 512;
 // A TLSNotary upgrade that breaks its wire protocol takes new capture and
 // notarization mode numbers, so mismatched client and notary builds fail at
 // the prelude instead of stalling mid-session. Modes 2, 3, 5 and 6 are retired;
-// 7 and 8 came with the TLSNotary rebase onto v0.1.0-beta.1. Witness mode does
+// 7 and 8 predate the hidden header delimiter proof. Witness mode does
 // not use TLSNotary and keeps its number.
-const NOTARY_MODE_CAPTURE: u8 = 7;
-const NOTARY_MODE_NOTARIZATION: u8 = 8;
+const NOTARY_MODE_CAPTURE: u8 = 9;
+const NOTARY_MODE_NOTARIZATION: u8 = 10;
 const NOTARY_MODE_WITNESS: u8 = 4;
 const NOTARY_ADMISSION_ACCEPTED: u8 = 1;
 const NOTARY_ADMISSION_REJECTED: u8 = 2;
@@ -661,38 +665,57 @@ fn disclosed_http_ranges(
         sent.union_mut(body);
     }
 
-    let mut final_responses = transcript
-        .responses
-        .iter()
-        .filter(|response| !is_interim_http_response(response));
-    let response = final_responses
-        .next()
-        .ok_or_else(|| anyhow!("expected exactly one final HTTP response {context}"))?;
-    if final_responses.next().is_some() {
+    let Some((last, interim)) = transcript.responses.split_last() else {
         bail!("expected exactly one final HTTP response {context}");
-    }
+    };
+    ensure!(
+        !is_interim_http_response(last) && interim.iter().all(is_interim_http_response),
+        "expected exactly one final HTTP response {context}"
+    );
     let mut received = RangeSet::default();
-    received.union_mut(response.without_data());
-    for value in &response.headers {
-        if may_disclose_header_value(&value.name.as_str(), &value.value.as_bytes()) {
-            received.union_mut(value);
-        } else {
-            received.union_mut(value.without_value());
+    for response in &transcript.responses {
+        received.union_mut(response.without_data());
+        for header in &response.headers {
+            if may_disclose_header_value(&header.name.as_str(), &header.value.as_bytes()) {
+                received.union_mut(header);
+            } else {
+                received.union_mut(header.without_value());
+            }
         }
-    }
-    if let Some(body) = &response.body {
-        received.union_mut(body);
+        if let Some(body) = &response.body {
+            received.union_mut(body);
+        }
     }
     Ok(DisclosedHttpRanges { sent, received })
 }
 
-/// HTTP/1.1 permits informational responses before the final response. They
-/// are covered by the TLS transcript but are not part of the provider response
-/// disclosed in a capture. `101 Switching Protocols` is rejected separately
-/// because the proxy only supports ordinary HTTP/1.1 exchanges.
 fn is_interim_http_response(response: &HttpTranscriptResponse) -> bool {
-    let code = response.status.code.as_str();
-    code.starts_with('1')
+    response.status.code.as_str().starts_with('1')
+}
+
+/// Visit each bodyless informational response in wire order, then return the
+/// final response. All consumers use the same boundary for the final body.
+fn final_http_response(
+    mut bytes: &[u8],
+    mut inspect: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<&[u8]> {
+    while bytes.starts_with(b"HTTP/1.1 1") {
+        let status = bytes.get(9..12).context("incomplete HTTP status")?;
+        ensure!(
+            status.iter().all(u8::is_ascii_digit)
+                && status != b"101"
+                && matches!(bytes.get(12), Some(b' ' | b'\r')),
+            "invalid informational HTTP status"
+        );
+        let end = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .context("incomplete informational response")?
+            + 4;
+        inspect(&bytes[..end])?;
+        bytes = &bytes[end..];
+    }
+    Ok(bytes)
 }
 
 /// Packs disjoint HTTP ranges into the fewest bounded commitments. One child
@@ -728,16 +751,20 @@ fn commit_bounded_ranges(
 }
 
 fn may_disclose_header_value(name: &str, value: &[u8]) -> bool {
-    name.eq_ignore_ascii_case(DISCLOSED_HEADER_VALUE_NAME)
+    (name.eq_ignore_ascii_case(DISCLOSED_HEADER_VALUE_NAME)
         && value
             .trim_ascii()
-            .eq_ignore_ascii_case(DISCLOSED_TRANSFER_ENCODING_VALUE)
+            .eq_ignore_ascii_case(DISCLOSED_TRANSFER_ENCODING_VALUE))
+        || (name.eq_ignore_ascii_case("content-length")
+            && value.trim_ascii().iter().all(u8::is_ascii_digit))
 }
 
 /// Enforces the trace-package disclosure contract after the TLSNotary
 /// presentation has authenticated these bytes.
 pub fn validate_disclosed_http_redactions(request: &[u8], response: &[u8]) -> Result<()> {
     validate_redacted_headers(request, "request")?;
+    let response =
+        final_http_response(response, |head| validate_redacted_headers(head, "response"))?;
     validate_redacted_headers(response, "response")
 }
 
@@ -852,9 +879,9 @@ fn capture_receipt_message(receipt: &CaptureReceipt) -> Result<Vec<u8>> {
         connection_info: &receipt.connection_info,
         server_ephemeral_key: &receipt.server_ephemeral_key,
     })?;
-    // Domain separation keeps a capture receipt signature from verifying as
-    // any other message the notary key signs.
-    let mut message = b"UCP capture receipt\0".to_vec();
+    // The prelaunch signer used a different domain before checking upstream writes.
+    // Keep its signatures distinct even with the same v1 label and notary key.
+    let mut message = b"UCP forwarded capture receipt\0".to_vec();
     message.extend_from_slice(&payload);
     Ok(message)
 }
@@ -1300,6 +1327,10 @@ async fn notarize_capture_checkpoint_within(
                 records: state.records().clone(),
                 prove_request: prove_config.to_request(),
             };
+            let redactions = HeaderRedactions::from_request(
+                &request.prove_request,
+                &request.receipt.connection_info.transcript_length,
+            )?;
             write_frame(&mut socket, &bcs::to_bytes(&request)?, max_frame_bytes).await?;
 
             let session = Session::new(socket);
@@ -1319,6 +1350,7 @@ async fn notarize_capture_checkpoint_within(
                     &mut prover_context,
                     &prove_config,
                     MAX_PRIVATE_CHUNK_BYTES,
+                    Some(redactions.ranges()),
                     &|value| {
                         liveness.touch();
                         progress(NotarizationProgress::Proof(NotarizationProofProgress {
@@ -1356,6 +1388,7 @@ async fn notarize_capture_checkpoint_within(
             let attestation: Attestation =
                 bcs::from_bytes(&read_frame(&mut socket, max_frame_bytes).await?)?;
             attestation_request.validate(&attestation, &crypto_provider)?;
+            redactions.verify(attestation.body.extensions())?;
             Ok(LocalProof {
                 server_name: checkpoint.receipt.server_name.clone(),
                 attestation: bcs::to_bytes(&attestation)?,
@@ -1804,6 +1837,16 @@ async fn run_notarization_session(
         .map_err(NotarySessionFailure::client)?;
     validate_notarization_request_limits(&request.prove_request, max_total_private_chunk_bytes)
         .map_err(NotarySessionFailure::client)?;
+    if transcript_bytes > max_total_private_chunk_bytes {
+        return Err(NotarySessionFailure::client(anyhow!(
+            "notarization proof request exceeds notary resource limits"
+        )));
+    }
+    let redactions = HeaderRedactions::from_request(
+        &request.prove_request,
+        &request.receipt.connection_info.transcript_length,
+    )
+    .map_err(NotarySessionFailure::client)?;
     let server_name = request
         .receipt
         .server_name
@@ -1841,6 +1884,7 @@ async fn run_notarization_session(
             &request.prove_request,
             Some(ServerName::Dns(server_name)),
             MAX_PRIVATE_CHUNK_BYTES,
+            Some(redactions.ranges()),
         ),
         SessionDriverTask::new(driver_task),
         &liveness,
@@ -1863,6 +1907,7 @@ async fn run_notarization_session(
         request.receipt.connection_info,
         request.receipt.server_ephemeral_key,
         output.transcript_commitments,
+        &redactions,
     )
     .map_err(NotarySessionFailure::service)?;
     let attestation =
@@ -1895,6 +1940,7 @@ fn sign_attestation(
     connection_info: ConnectionInfo,
     server_ephemeral_key: ServerEphemKey,
     transcript_commitments: Vec<tlsn::transcript::TranscriptCommitment>,
+    checked_redactions: &HeaderRedactions,
 ) -> Result<Attestation> {
     let signer = Box::new(Secp256k1Signer::new(&signing_key.to_bytes())?);
     let mut provider = CryptoProvider::default();
@@ -1904,6 +1950,7 @@ fn sign_attestation(
         .build()?;
     let mut builder = Attestation::builder(&config).accept_request(request)?;
     builder
+        .extension(checked_redactions.extension())
         .connection_info(connection_info)
         .server_ephemeral_key(server_ephemeral_key)
         .transcript_commitments(transcript_commitments);
@@ -2108,6 +2155,10 @@ fn verify_capture_value_with_provider(
 ) -> Result<()> {
     use tlsn::attestation::presentation::{Presentation, PresentationOutput};
 
+    ensure!(
+        capture.manifest.format == TRACE_EVIDENCE_FORMAT,
+        "unsupported Notarized evidence format"
+    );
     if capture.manifest.artifacts.evidence_sha256 != sha256_hex(&capture.evidence)
         || capture.manifest.artifacts.request_disclosed_sha256
             != sha256_hex(&capture.request_disclosed)
@@ -2127,6 +2178,7 @@ fn verify_capture_value_with_provider(
     let PresentationOutput {
         server_name,
         connection_info,
+        extensions,
         transcript,
         ..
     } = presentation.verify(crypto_provider)?;
@@ -2147,12 +2199,15 @@ fn verify_capture_value_with_provider(
         bail!("capture timestamp does not match the authenticated TLS connection");
     }
     let transcript = transcript.ok_or_else(|| anyhow!("presentation omitted transcript"))?;
+    HeaderRedactions::from_transcript(&transcript).verify(&extensions)?;
     if transcript.sent_unsafe(transcript.len_sent())? != capture.request_disclosed
         || transcript.received_unsafe(transcript.len_received())? != capture.response
     {
         bail!("capture HTTP artifacts do not match the authenticated presentation");
     }
     validate_disclosed_http_redactions(&capture.request_disclosed, &capture.response)?;
+    http_disclosure::validate_request(&capture.request_disclosed, transcript.sent_authed())?;
+    http_disclosure::validate_response(&capture.response, transcript.received_authed())?;
     Ok(())
 }
 
@@ -2182,16 +2237,7 @@ fn validate_trace_id(trace_id: &str) -> Result<()> {
 }
 
 fn validate_provider_name(provider_name: &str, host: &str) -> Result<()> {
-    let expected = match host {
-        "api.openai.com" => "openai",
-        "chatgpt.com" => "openai",
-        "api.anthropic.com" => "anthropic",
-        "api.deepseek.com" => "deepseek",
-        "openrouter.ai" => "openrouter",
-        // Non-production test fixtures and explicitly configured future hosts
-        // use their authenticated DNS name as the unambiguous provider label.
-        other => other,
-    };
+    let expected = providers::provider_host(host).map_or(host, |provider| provider.name);
     if provider_name != expected {
         bail!(
             "provider name {provider_name:?} does not match authenticated host {host:?}; expected {expected:?}"
@@ -2882,6 +2928,8 @@ mod tests {
             (3, false),
             (5, false),
             (6, false),
+            (7, false),
+            (8, false),
             (NOTARY_MODE_WITNESS, true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3104,6 +3152,7 @@ mod tests {
         assert!(validate_provider_name("anthropic", "api.anthropic.com").is_ok());
         assert!(validate_provider_name("deepseek", "api.deepseek.com").is_ok());
         assert!(validate_provider_name("openrouter", "openrouter.ai").is_ok());
+        assert!(validate_provider_name("gcp.gemini", "generativelanguage.googleapis.com").is_ok());
         assert!(validate_provider_name("anthropic", "api.openai.com").is_err());
         assert!(validate_provider_name("openai", "openrouter.ai").is_err());
     }
@@ -3278,7 +3327,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_http_commitments_ignore_interim_responses() {
+    fn deferred_http_commitments_authenticate_interim_structure() {
         let sent = b"POST /v1/responses HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}".to_vec();
         let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
         let final_response = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
@@ -3300,11 +3349,14 @@ mod tests {
         }
 
         assert_eq!(committed_received, disclosure.received);
-        assert!(
-            committed_received
-                .iter()
-                .all(|range| range.start >= interim.len()),
-            "interim response bytes must remain undisclosed"
+        assert_eq!(
+            committed_received,
+            RangeSet::from(0..transcript.received().len())
+        );
+        http_disclosure::validate_response(transcript.received(), &committed_received).unwrap();
+        assert_eq!(
+            final_http_response(transcript.received(), |_| Ok(())).unwrap(),
+            final_response
         );
 
         let upgrade = Transcript::new(
@@ -3570,6 +3622,60 @@ mod tests {
             .unwrap();
 
         receipt.verify(&trusted_public_key).unwrap();
+        // Independently encode what the prelaunch notary signed for these same v1 fields.
+        assert_eq!(receipt.format, "ucp/capture-receipt/v1");
+        let mut old_message = b"UCP capture receipt\0".to_vec();
+        old_message.extend(
+            bcs::to_bytes(&(
+                "ucp/capture-receipt/v1",
+                &receipt.server_name,
+                receipt.root_binding,
+                receipt.record_digest,
+                &receipt.connection_info,
+                &receipt.server_ephemeral_key,
+            ))
+            .unwrap(),
+        );
+        let old_signature: Signature = signing_key.sign(&old_message);
+        let old_receipt = CaptureReceipt {
+            signature: old_signature.to_bytes().to_vec(),
+            ..receipt.clone()
+        };
+        assert!(
+            old_receipt
+                .verify(&trusted_public_key)
+                .unwrap_err()
+                .to_string()
+                .contains("signature did not verify")
+        );
+
+        // The signer alone may add the predicate extension.
+        let redactions = HeaderRedactions::from_request(
+            &client_proof_request(state.transcript()).unwrap(),
+            &receipt.connection_info.transcript_length,
+        )
+        .unwrap();
+        let mut config = RequestConfig::builder();
+        config.extension(redactions.extension());
+        let config = config.build().unwrap();
+        let mut builder = AttestationRequest::builder(&config);
+        builder
+            .server_name(ServerName::Dns(SERVER_DOMAIN.try_into().unwrap()))
+            .handshake_data(handshake.clone())
+            .transcript(state.transcript().clone());
+        let (client_request, _) = builder.build(&CryptoProvider::default()).unwrap();
+        assert!(
+            sign_attestation(
+                &signing_key,
+                client_request,
+                receipt.connection_info.clone(),
+                receipt.server_ephemeral_key.clone(),
+                Vec::new(),
+                &redactions
+            )
+            .is_err()
+        );
+
         let wrong_key = SigningKey::from_slice(&[8; 32]).unwrap();
         assert!(
             receipt

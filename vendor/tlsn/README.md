@@ -41,6 +41,12 @@ For evaluation, we recommend using [tagged releases](https://github.com/tlsnotar
 - [examples](./crates/examples/): Examples on how to use the TLSNotary protocol.
 - [tlsn](./crates/tlsn/): The TLSNotary library.
 
+## Local Capture patch
+
+`crates/tlsn/src/verifier.rs` counts successful upstream writes. Only a final
+TLS alert may remain undelivered. Capture also checks hidden HTTP header bytes
+in the deferred proof VM. See [VENDORED.md](VENDORED.md) for the protocol changes.
+
 This repository contains the source code for the Rust implementation of the TLSNotary protocol. For additional tools and implementations related to TLSNotary, visit <https://github.com/tlsnotary>. This includes repositories such as [`tlsn-extension`](https://github.com/tlsnotary/tlsn-extension), among others.
 
 

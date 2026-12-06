@@ -6011,7 +6011,7 @@ dependencies = [
 
 [[package]]
 name = "tlsn"
-version = "0.1.0-beta.1.undertext.1"
+version = "0.1.0-beta.1.undertext.2"
 dependencies = [
  "aes 0.8.4",
  "bincode",

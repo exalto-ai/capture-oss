@@ -1,3 +1,4 @@
+use crate::transcript_internal::commit::delimiter::{self, Operation};
 use mpc_tls::SessionKeys;
 use mpz_common::Context;
 use mpz_memory_core::binary::Binary;
@@ -71,6 +72,7 @@ pub(crate) async fn prove_ephemeral_chunks<T: Vm<Binary> + Send + Sync>(
         chunk_bytes,
         salt,
         &|_| {},
+        None,
     )
     .await
 }
@@ -92,6 +94,7 @@ pub(crate) async fn prove_ephemeral_chunks_from_binding(
     chunk_bytes: usize,
     salt: [u8; 16],
     progress: &(dyn Fn(DeferredProofProgress) + Send + Sync),
+    no_crlf: Option<(&RangeSet<usize>, &RangeSet<usize>)>,
 ) -> Result<ProverOutput> {
     if config
         .reveal()
@@ -114,15 +117,6 @@ pub(crate) async fn prove_ephemeral_chunks_from_binding(
         return Err(Error::user().with_msg("private chunk proofs require hash commitments"));
     }
 
-    let bytes_total = hash_idxs.iter().map(|(_, idx, _)| idx.len()).sum();
-    let commitments_total = hash_idxs.len();
-    let mut current = DeferredProofProgress {
-        bytes_total,
-        commitments_total,
-        ..DeferredProofProgress::default()
-    };
-    progress(current);
-
     let mut seen_sent = RangeSet::default();
     let mut seen_recv = RangeSet::default();
     for (direction, idx, _) in &hash_idxs {
@@ -142,12 +136,22 @@ pub(crate) async fn prove_ephemeral_chunks_from_binding(
         seen.union_mut(idx);
     }
 
+    let chunks = delimiter::chunks(hash_idxs, no_crlf, chunk_bytes)?;
+    let bytes_total = chunks.iter().map(|(_, idx, _)| idx.len()).sum();
+    let commitments_total = chunks.len();
+    let mut current = DeferredProofProgress {
+        bytes_total,
+        commitments_total,
+        ..DeferredProofProgress::default()
+    };
+    progress(current);
+
     let mut output = ProverOutput {
         transcript_commitments: Vec::new(),
         transcript_secrets: Vec::new(),
     };
 
-    for (direction, idx, alg) in hash_idxs {
+    for (direction, idx, operation) in chunks {
         let chunk_start = Instant::now();
         let chunk_len = idx.len();
         let mut child_vm = new_prover_zk_vm();
@@ -200,6 +204,13 @@ pub(crate) async fn prove_ephemeral_chunks_from_binding(
                 .with_source(e)
         })?;
         let authentication_ms = chunk_start.elapsed().as_millis() - binding_ms;
+        let Operation::Hash(alg) = operation else {
+            delimiter::check(ctx, &mut child_vm, &refs, &idx).await?;
+            delimiter::profile("prover", direction, chunk_len, chunk_start.elapsed());
+            current.commitments_completed += 1;
+            progress(current);
+            continue;
+        };
         let transcript_refs = match direction {
             Direction::Sent => TranscriptRefs {
                 sent: refs,

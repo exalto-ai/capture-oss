@@ -1,3 +1,4 @@
+use crate::transcript_internal::commit::delimiter::{self, Operation};
 use mpc_tls::SessionKeys;
 use mpz_common::Context;
 use mpz_memory_core::binary::Binary;
@@ -59,6 +60,7 @@ async fn verify_ephemeral_chunks<T: Vm<Binary> + Send + Sync>(
         request,
         server_name,
         chunk_bytes,
+        None,
     )
     .await
 }
@@ -79,6 +81,7 @@ pub(crate) async fn verify_ephemeral_chunks_from_binding(
     request: &ProveRequest,
     server_name: Option<ServerName>,
     chunk_bytes: usize,
+    no_crlf: Option<(&RangeSet<usize>, &RangeSet<usize>)>,
 ) -> Result<VerifierOutput> {
     let sent_plaintext = transcript.sent_unsafe(ciphertext_sent.len()).map_err(|e| {
         Error::internal()
@@ -122,7 +125,7 @@ pub(crate) async fn verify_ephemeral_chunks_from_binding(
         seen.union_mut(idx);
     }
     let mut commitments = Vec::new();
-    for (direction, idx, alg) in idxs {
+    for (direction, idx, operation) in delimiter::chunks(idxs, no_crlf, chunk_bytes)? {
         let chunk_start = Instant::now();
         let chunk_len = idx.len();
         let mut child = new_verifier_zk_vm();
@@ -165,6 +168,11 @@ pub(crate) async fn verify_ephemeral_chunks_from_binding(
             .await
             .map_err(|e| Error::internal().with_source(e))?;
         let authentication_ms = chunk_start.elapsed().as_millis() - binding_ms;
+        let Operation::Hash(alg) = operation else {
+            delimiter::check(ctx, &mut child, &refs, &idx).await?;
+            delimiter::profile("verifier", direction, chunk_len, chunk_start.elapsed());
+            continue;
+        };
         let refs = match direction {
             Direction::Sent => TranscriptRefs {
                 sent: refs,

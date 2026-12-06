@@ -200,11 +200,18 @@ fn split_http(
     bytes: &[u8],
     location: PublicPackageLocation,
 ) -> Result<(&[u8], &[u8]), PublicPackageSafetyError> {
-    let boundary = bytes
+    let final_message = if location == PublicPackageLocation::ResponseHeaders {
+        crate::final_http_response(bytes, |_| Ok(()))
+            .map_err(|_| PublicPackageSafetyError::new("http_invalid", location))?
+    } else {
+        bytes
+    };
+    let prefix = bytes.len() - final_message.len();
+    let boundary = final_message
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .ok_or_else(|| PublicPackageSafetyError::new("http_invalid", location))?;
-    Ok(bytes.split_at(boundary + 4))
+    Ok(bytes.split_at(prefix + boundary + 4))
 }
 
 fn scan_request_target(head: &[u8]) -> Result<(), PublicPackageSafetyError> {

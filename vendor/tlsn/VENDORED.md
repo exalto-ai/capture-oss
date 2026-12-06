@@ -68,3 +68,13 @@ commit, resolve conflicts, and copy the result back. Drop any patch upstream
 has absorbed, update the base commit above, increment the version suffix and
 the prelude modes, and run the vendored `tlsn` and `tlsn-core` tests: CI runs
 only the `oss` workspace, not these crates' own tests.
+
+## Deferred HTTP header predicate
+
+Capture's deferred prover and verifier can run a private CR/LF check over
+specified sent and received positions. Each bounded child VM authenticates
+its plaintext references against the original ciphertext and root key binding.
+It opens a Boolean for at most 1,024 bytes at a time. The application signs
+the exact directional ranges only after every check succeeds. See
+`tlsn/src/transcript_internal/commit/delimiter.rs`. Revision
+`.undertext.2` uses Capture prelude modes 9 and 10.

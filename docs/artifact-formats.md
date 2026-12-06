@@ -15,7 +15,11 @@ Do not describe them interchangeably.
 Format: `ucp/capture-checkpoint/v1`, BCS-encoded inside the vault envelope:
 the bytes `ucp/vault/v1\0`, a random 24-byte nonce, and the XChaCha20-Poly1305
 ciphertext under the organization's vault key. Its signed receipt uses
-`ucp/capture-receipt/v1`.
+`ucp/capture-receipt/v1`. It binds the encrypted application records in both
+directions. Before signing, the notary checks that it wrote all outbound
+application records to the upstream connection. The signature covers the ASCII
+prefix `UCP forwarded capture receipt`, a NUL byte, and the BCS-encoded
+unsigned receipt fields.
 
 The capture contains the client checkpoint and signed receipt required to
 complete private proof generation later. That checkpoint can reconstruct the
@@ -98,6 +102,16 @@ Contains the BCS-encoded TLSNotary presentation, notary signature, provider TLS
 identity binding, and selective-disclosure proof. It is the cryptographic
 evidence, not a human-readable receipt.
 
+A Notarized presentation must contain exactly one signed TLSNotary extension with ID
+`ucp/http-header-no-crlf/v1`. During sealing the notary uses the private
+proof VM to check that every omitted byte is neither CR nor LF. Its extension
+value is SHA-256 of the two omitted range lists, sent first. Encode each list
+as its count followed by the start and exclusive end of each ascending,
+coalesced range, all unsigned 64-bit little-endian integers. The offline
+verifier recomputes both lists from the verified presentation. All start lines,
+header names, framing values, line endings and body bytes must be authenticated,
+including the structure of informational responses preceding the final one.
+
 ### `evidence.witness`
 
 Present only in a Witnessed package. Contains the `ucp/witness-receipt/v1`
@@ -125,7 +139,8 @@ trace SHA-256. The embedded key is not trusted merely because it appears here.
 
 Contains the authenticated request line, header names, structural delimiters,
 and body. Every header value is replaced by undisclosed bytes except an exact,
-case-insensitive `Transfer-Encoding: chunked` value. The complete request body
+case-insensitive `Transfer-Encoding: chunked` value or a numeric
+`Content-Length`. The complete request body
 remains visible and can include system instructions, tool definitions,
 messages, and tool results.
 
