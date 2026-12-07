@@ -8,9 +8,9 @@ publish = false
 [workspace]
 
 [dependencies]
-undertext-capture = { git = "https://github.com/exalto-ai/capture-oss", rev = "e590589df64a9ca1b76e46d0176f3133e64ef08c" }
+undertext-capture = { git = "https://github.com/exalto-ai/capture-oss", rev = "dd71dbc565dbc005da9059e0038022ad01874af1" }
 
 # Cargo only applies patches from the consuming application's workspace root.
 # Keep this revision identical to the SDK revision above.
 [patch."https://github.com/tlsnotary/tlsn-utils"]
-spansy = { git = "https://github.com/exalto-ai/capture-oss", rev = "e590589df64a9ca1b76e46d0176f3133e64ef08c" }
+spansy = { git = "https://github.com/exalto-ai/capture-oss", rev = "dd71dbc565dbc005da9059e0038022ad01874af1" }

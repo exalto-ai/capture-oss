@@ -11,11 +11,11 @@ bytes go (S3, a database, a file) is up to you.
 | Node.js | [`js`](js) | `@undertext/capture`: napi-rs bindings plus a `fetch` for SDK clients |
 | CLI | [`cli`](cli) | `undertext-capture`: a loopback proxy over the Rust SDK, for agents you can't change |
 
-Python and Node.js packages are published as `0.0.1`. Install them in your project:
+Python and Node.js packages are published as `0.0.2`. Install them in your project:
 
 ```sh
-pip install 'undertext-capture[httpx2]==0.0.1'
-npm install @undertext/capture@0.0.1
+pip install 'undertext-capture[httpx2]==0.0.2'
+npm install @undertext/capture@0.0.2
 ```
 
 Prebuilt packages support Linux x64/ARM64 (glibc 2.28 or later) and Apple
@@ -131,11 +131,11 @@ provider error response reaches your code unchanged but produces no artifact.
 A failure to produce or keep an artifact never fails the model call, which a
 client would retry as a new, paid request: the adapters report that failure separately.
 
-### Observe an attempt (source SDK)
+### Observe an attempt
 
 Pass `on_attempt_complete` to either Python transport or `onAttemptComplete`
-to Node's `createFetch`. It replaces the error-only callback in version
-`0.0.1`. Each selected HTTP attempt gets a fresh attempt ID, including retries
+to Node's `createFetch`. Since `0.0.2` it replaces the error-only callback,
+`on_error` or `onError`. Each selected HTTP attempt gets a fresh attempt ID, including retries
 inside the provider client. In Python, use `AsyncCaptureTransport` for callbacks
 that return awaitables. Requests declined by the capture predicate are
 forwarded without an attempt record.
@@ -173,10 +173,10 @@ reading transcripts and must use the same public revision as the SDK:
 
 ```toml
 [dependencies]
-undertext-capture = { git = "https://github.com/exalto-ai/capture-oss", rev = "e590589df64a9ca1b76e46d0176f3133e64ef08c" }
+undertext-capture = { git = "https://github.com/exalto-ai/capture-oss", rev = "dd71dbc565dbc005da9059e0038022ad01874af1" }
 
 [patch."https://github.com/tlsnotary/tlsn-utils"]
-spansy = { git = "https://github.com/exalto-ai/capture-oss", rev = "e590589df64a9ca1b76e46d0176f3133e64ef08c" }
+spansy = { git = "https://github.com/exalto-ai/capture-oss", rev = "dd71dbc565dbc005da9059e0038022ad01874af1" }
 ```
 
 The independent [`git-consumer`](rust/examples/git-consumer) application
@@ -193,7 +193,7 @@ agent you can't change, such as Claude Code or Codex, records through it. It
 serves the same fixed routes as `capture-server` and writes each call's
 artifact to `--dir` once the response ends.
 
-Download the CLI archive for your platform from the [0.0.1 release](https://github.com/exalto-ai/capture-oss/releases/tag/v0.0.1),
+Download the CLI archive for your platform from the [0.0.2 release](https://github.com/exalto-ai/capture-oss/releases/tag/v0.0.2),
 extract it, and put `undertext-capture` on your `PATH`.
 
 ```bash
@@ -231,7 +231,7 @@ runtime never needs Python or Node.
 
 ## Package preparation
 
-The initial package version is `0.0.1`. The **SDK packages** GitHub Actions
+The current package version is `0.0.2`. The **SDK packages** GitHub Actions
 workflow builds Python wheels, npm tarballs, and CLI archives for Linux
 x64/ARM64 (glibc 2.28 or later) and macOS Apple Silicon. It runs on packaging
 pull requests and manual dispatch, and uploads build artifacts without
@@ -275,4 +275,4 @@ the public source. No crates.io upload is needed for this release.
 
 Before an upload, tag the corresponding public `capture-oss` revision. The
 public mirror rewrites commits, so its commit IDs differ from the development
-repository. Release `0.0.1` uses the public `v0.0.1` tag.
+repository. Each release `X.Y.Z` uses the public `vX.Y.Z` tag.
