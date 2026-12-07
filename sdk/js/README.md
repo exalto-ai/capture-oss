@@ -4,7 +4,7 @@ Capture model-provider calls and receive their evidence as bytes. Requires
 Node.js 22 or later. This is early software; APIs and artifact formats may change.
 
 ```sh
-npm install @undertext/capture@0.0.1
+npm install @undertext/capture@0.0.2
 ```
 
 Witnessed calls send plaintext and credentials to the notary operator and

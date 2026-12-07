@@ -290,7 +290,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "capture-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3954,7 +3954,7 @@ checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
 
 [[package]]
 name = "undertext-capture"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3974,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "undertext-capture-node"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "http",

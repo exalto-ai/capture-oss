@@ -11,7 +11,7 @@ exclude = ["vendor/tlsn", "vendor/tlsn-utils", "sdk/python", "sdk/js"]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 
 [workspace.dependencies]
 anyhow = "1.0"

@@ -1,6 +1,6 @@
 {
   "name": "@undertext/capture",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "description": "Seal model-provider calls with an Undertext Capture notary and get the evidence back as bytes",
   "license": "MIT",

@@ -972,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "capture-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "capture-engine"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "capture-notary"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "capture-server"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -6123,7 +6123,7 @@ checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
 
 [[package]]
 name = "undertext-capture"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6143,7 +6143,7 @@ dependencies = [
 
 [[package]]
 name = "undertext-capture-cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "axum",

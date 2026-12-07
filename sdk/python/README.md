@@ -4,7 +4,7 @@ Capture model-provider calls and receive their evidence as bytes. Requires
 Python 3.11 or later. This is early software; APIs and artifact formats may change.
 
 ```sh
-pip install 'undertext-capture[httpx2]==0.0.1'
+pip install 'undertext-capture[httpx2]==0.0.2'
 ```
 
 Witnessed calls send plaintext and credentials to the notary operator and
