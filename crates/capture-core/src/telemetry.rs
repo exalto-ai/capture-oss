@@ -110,7 +110,7 @@ fn describe_metrics() {
     );
     describe_counter!(
         "capture_notary_sessions_total",
-        "Notary protocol sessions by mode and outcome"
+        "Notary protocol sessions by mode and outcome; policy rejections also carry their reason"
     );
     describe_histogram!(
         "capture_notary_session_duration_seconds",

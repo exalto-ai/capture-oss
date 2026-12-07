@@ -787,7 +787,13 @@ async fn handle_connection(task: ConnectionTask) {
     {
         Ok(grant) => grant,
         Err(rejection) => {
-            counter!("capture_notary_sessions_total", "mode" => session_mode_label(mode), "outcome" => "rejected_policy").increment(1);
+            counter!(
+                "capture_notary_sessions_total",
+                "mode" => session_mode_label(mode),
+                "outcome" => "rejected_policy",
+                "reason" => rejection.code()
+            )
+            .increment(1);
             if let Err(error) = write_notary_admission(&mut stream, Err(rejection)).await {
                 tracing::debug!(%error, "could not send notary admission rejection");
             }
