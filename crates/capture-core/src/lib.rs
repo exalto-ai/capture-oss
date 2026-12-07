@@ -2384,8 +2384,11 @@ const SEAL_ADMISSION_RETRY: SealAdmissionRetry = SealAdmissionRetry {
 };
 
 /// Opens an admitted sealing session, retrying within the window when the
-/// notary is at its notarization capacity, or the connection closes or goes
-/// unanswered before the notary admits it. None of these started a session.
+/// notary is at its notarization capacity or cannot reach its admission
+/// service, or the connection closes or goes unanswered before the notary
+/// admits it. None of these started a session. A retry presents the same
+/// ticket, so one the admission service already redeemed is denied, which
+/// ends the retries.
 async fn connect_sealing_notary(
     notary: &NotaryEndpoint,
     admission_value: Option<&str>,
@@ -2415,7 +2418,11 @@ async fn connect_sealing_notary(
 
 fn retryable_before_admission(error: &anyhow::Error) -> bool {
     if let Some(admission) = notary_admission_error(error) {
-        return admission.rejection() == NotaryAdmissionRejection::NotarizationAtCapacity;
+        return matches!(
+            admission.rejection(),
+            NotaryAdmissionRejection::NotarizationAtCapacity
+                | NotaryAdmissionRejection::AdmissionServiceUnavailable
+        );
     }
     error.chain().any(|cause| {
         cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -2721,20 +2728,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sealing_retries_capacity_rejections_and_closes_before_admission() {
+    async fn sealing_retries_transient_rejections_and_closes_before_admission() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            // A busy notary, one that closes before answering, one that never
-            // answers, then one that admits the session.
-            let (mut socket, _) = listener.accept().await.unwrap();
-            read_notary_session_prelude(&mut socket).await.unwrap();
-            write_notary_admission(
-                &mut socket,
-                Err(NotaryAdmissionRejection::NotarizationAtCapacity),
-            )
-            .await
-            .unwrap();
+            // A busy notary, one that cannot reach its admission service, one
+            // that closes before answering, one that never answers, then one
+            // that admits the session.
+            for rejection in [
+                NotaryAdmissionRejection::NotarizationAtCapacity,
+                NotaryAdmissionRejection::AdmissionServiceUnavailable,
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_notary_session_prelude(&mut socket).await.unwrap();
+                write_notary_admission(&mut socket, Err(rejection))
+                    .await
+                    .unwrap();
+            }
             let (mut socket, _) = listener.accept().await.unwrap();
             read_notary_session_prelude(&mut socket).await.unwrap();
             drop(socket);
