@@ -2497,11 +2497,14 @@ async fn lock_live_replica(
     transaction: &mut sqlx::Transaction<'_, Postgres>,
     identity: &ReplicaIdentity,
 ) -> MetadataResult<()> {
+    // FOR SHARE lets concurrent claimed operations on the same replica run in
+    // parallel while still conflicting with UPDATE/DELETE on captured.replicas
+    // so replica takeover or release cannot race with an in-flight write.
     let live = sqlx::query_scalar::<_, String>(
         "SELECT instance_id FROM captured.replicas
          WHERE instance_id=$1 AND incarnation_id=$2::uuid
            AND lease_expires_at>clock_timestamp()
-         FOR UPDATE",
+         FOR SHARE",
     )
     .bind(identity.instance_id())
     .bind(identity.incarnation_id())
@@ -4112,5 +4115,62 @@ mod tests {
         .unwrap();
         let replica = ReplicaIdentity::new("replica-a").unwrap();
         store.register_replica(&replica, &vault, 20).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker and a disposable PostgreSQL 17 container"]
+    async fn lock_live_replica_allows_concurrent_claimed_writes_while_preserving_fencing() {
+        let server = TestPostgres::start().await;
+        let store = server_store(
+            &server,
+            "daemon_shared_replica_lock",
+            TEST_SERVER_COMPATIBILITY,
+        )
+        .await;
+        let replica = live_replica(&store, "replica-shared").await;
+
+        let mut tx_a = store.pool.begin().await.unwrap();
+        super::lock_live_replica(&mut tx_a, &replica).await.unwrap();
+
+        // A second claimed transaction on the same replica must not block on tx_a.
+        let mut tx_b = store.pool.begin().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            super::lock_live_replica(&mut tx_b, &replica),
+        )
+        .await
+        .expect("concurrent claimed write blocked on same replica")
+        .unwrap();
+        tx_b.commit().await.unwrap();
+
+        // Release/takeover still conflicts with FOR SHARE until tx_a commits.
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_flag = Arc::clone(&released);
+        let release_store = store.clone();
+        let release_replica = replica.clone();
+        let releaser = tokio::spawn(async move {
+            release_store
+                .release_replica(&release_replica)
+                .await
+                .unwrap();
+            released_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !released.load(std::sync::atomic::Ordering::SeqCst),
+            "replica release must wait for in-flight FOR SHARE transaction"
+        );
+        tx_a.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), releaser)
+            .await
+            .expect("replica release did not complete after tx_a committed")
+            .unwrap();
+
+        // After release, the old incarnation is fenced.
+        let mut tx_after = store.pool.begin().await.unwrap();
+        assert!(matches!(
+            super::lock_live_replica(&mut tx_after, &replica).await,
+            Err(MetadataStoreError::Fenced)
+        ));
     }
 }
