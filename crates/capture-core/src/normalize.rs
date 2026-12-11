@@ -615,18 +615,10 @@ fn anthropic_sse(events: &[Value]) -> Result<Value> {
                     .entry(index)
                     .or_insert_with(|| json!({"type":"text","text":""}));
                 if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                    block["text"] = Value::String(format!(
-                        "{}{}",
-                        block.get("text").and_then(Value::as_str).unwrap_or(""),
-                        text
-                    ));
+                    append_json_string_field(block, "text", text);
                 }
                 if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
-                    block["input"] = Value::String(format!(
-                        "{}{}",
-                        block.get("input").and_then(Value::as_str).unwrap_or(""),
-                        partial
-                    ));
+                    append_json_string_field(block, "input", partial);
                 }
             }
             Some("message_delta") => {
@@ -641,6 +633,14 @@ fn anthropic_sse(events: &[Value]) -> Result<Value> {
     Ok(
         json!({"model":model,"content":blocks.into_values().collect::<Vec<_>>(),"stop_reason":stop_reason,"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}}),
     )
+}
+
+fn append_json_string_field(block: &mut Value, field: &str, chunk: &str) {
+    if let Some(Value::String(existing)) = block.get_mut(field) {
+        existing.push_str(chunk);
+    } else {
+        block[field] = Value::String(chunk.to_owned());
+    }
 }
 
 fn openai_messages(messages: &Value) -> Result<Value> {
@@ -1386,5 +1386,56 @@ mod tests {
             verified_inference_from_capture(&manifest("deepseek"), &request, &response)
                 .expect_err("invalid terminal chunk framing");
         }
+    }
+
+    #[test]
+    fn anthropic_sse_appends_many_deltas_linearly_for_text_and_tool_input() {
+        let mut events = Vec::with_capacity(20_004);
+        events.push(json!({
+            "type": "message_start",
+            "message": {"model": "claude-sonnet-4-5", "usage": {"input_tokens": 12}}
+        }));
+        events.push(json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""}
+        }));
+        for _ in 0..10_000 {
+            events.push(json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "hello "}
+            }));
+        }
+        events.push(json!({
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "search", "input": {}}
+        }));
+        for _ in 0..10_000 {
+            events.push(json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": "a"}
+            }));
+        }
+        events.push(json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 20_000}
+        }));
+
+        let normalized = anthropic_sse(&events).expect("normalize large Anthropic stream");
+
+        assert_eq!(normalized["model"], "claude-sonnet-4-5");
+        assert_eq!(normalized["stop_reason"], "tool_use");
+        assert_eq!(
+            normalized["content"][0]["text"].as_str().unwrap(),
+            "hello ".repeat(10_000)
+        );
+        assert_eq!(
+            normalized["content"][1]["input"].as_str().unwrap(),
+            "a".repeat(10_000)
+        );
     }
 }
