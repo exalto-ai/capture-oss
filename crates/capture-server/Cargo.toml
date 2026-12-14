@@ -55,7 +55,7 @@ uuid = { workspace = true, features = ["v4"] }
 capture-core = { workspace = true, features = ["test-utils"] }
 capture-engine = { workspace = true, features = ["test-support"] }
 http-body-util = { workspace = true }
-testcontainers-modules = { version = "0.15", default-features = false, features = ["postgres"] }
+testcontainers-modules = { version = "0.16", default-features = false, features = ["postgres"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
